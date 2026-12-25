@@ -27,6 +27,12 @@ struct rb_io_blocking_operation {
 
     // The execution context of the blocking operation.
     struct rb_execution_context_struct *ec;
+
+    // An operation-scoped target passed to the Fiber scheduler if interrupted.
+    VALUE scheduler_interrupt_target;
+
+    // The events the operation waits for, or 0 if unknown.
+    int events;
 };
 
 /** Ruby's IO, metadata and buffers. */

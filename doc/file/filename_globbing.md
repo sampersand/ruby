@@ -3,16 +3,65 @@
 Filename globbing is a pattern-matching feature implemented in certain Ruby methods:
 
 - Dir.glob.
-- [`Dir[]`](https://docs.ruby-lang.org/en/master/Dir.html#method-c-5B-5D).
-- Pathname.glob.
 - Pathname#glob.
+- [`Dir[]`](../Dir.html#method-c-5B-5D),
+  which is like Dir.glob except that it does not accept keyword argument `flags`.
 
-Each `glob` method finds filesystem entries (files and directories)
-that match certain patterns.
+Each `glob` method selects filesystem entries (file and directory names)
+that match certain patterns,
+under the control of keyword arguments `base` and `flags`;
+the selected entries may be sorted, according to keyword argument `sort`.
 
-These methods are quite different
+These filename-globbing methods are quite different
 from [filename-matching](rdoc-ref:filename_matching.md) methods,
 which match patterns against string paths, and do not access the filesystem.
+
+Inputs to the filename-globbing methods:
+
+- The argument `patterns` is a string or an array of strings,
+  which are _not_ Regexp objects;
+  see [Patterns](#patterns).
+- Keyword argument `base` specifies the entry in the filesystem where searching is to begin;
+  see [base](#base).
+- Keyword argument `flags` specifies an integer value that may be defined by constants;
+  see [flags](#flags).
+  This argument is not available
+  in method [`Dir[]`](https://docs.ruby-lang.org/en/master/Dir.html#method-c-5B-5D),
+  for which the flags value is zero.
+- Keyword argument `sort` specifies whether the returned array is to be sorted.
+  see [sort](#sort).
+
+Their return values:
+
+- \Method `Dir[]` returns an array of the selected string entries.
+- \Method Dir.glob with no block returns an array of the selected string entries.
+- \Method Dir.glob with a block calls the block with each selected string entry
+  and returns `nil`.
+- \Method Pathname#glob with no block returns an array of Pathname objects
+  each based on a selected string entry.
+- \Method Pathname#glob with a block calls the block with each pathname
+  based on a selected string entry.
+
+Examples:
+
+```ruby
+Dir['*'].take(3)
+# => ["BSDL", "CONTRIBUTING.md", "COPYING"]
+Dir['*.rb', '*.h'].take(3)
+# => ["KNOWNBUGS.rb", "array.rb", "ast.rb"]
+Dir.glob('*').take(3)
+# => ["BSDL", "CONTRIBUTING.md", "COPYING"]
+Dir.glob(['*.rb', '*.h']).take(3)
+# => ["KNOWNBUGS.rb", "array.rb", "ast.rb"]
+Dir.glob('*.rb') {|entry_name| puts entry_name } # => nil
+Pathname('.').glob('*').take(3)
+# => [#<Pathname:BSDL>, #<Pathname:CONTRIBUTING.md>, #<Pathname:COPYING>]
+a = []
+Pathname('.').glob('*') {|pn| a << pn if pn.to_s.end_with?('.c') } # => nil
+a.take(3) # => [#<Pathname:addr2line.c>, #<Pathname:array.c>, #<Pathname:ast.c>]
+```
+
+The examples below for Pathname#glob do not give blocks.
 
 ## Patterns
 
@@ -28,6 +77,7 @@ see the sections below for details:
 | `'[a-z]`',<br>`'[^a-z]'` | Matches a single character from a range. | `'x[0-9]y'`,<br>`'x[^0-9]y'` |
 |        `'{ , }'`         | Matches alternatives.                    | `'{abc,def}'`                |
 |          `'**'`          | Matches directories recursively.         | `'**/test.rb'`               |
+|          `'***'`         | Matches recursively, following directory symlinks. | `'***/test.rb'` |
 |          `'\'`           | Escapes the next character.              | `'\\*'`, `'\?'`              |
 
 ## Patterns
@@ -208,7 +258,9 @@ Pathname('.').glob('{k ,L,R}*')
 
 ### Recursive Directory Matching (`'**'`)
 
-The double-asterisk pattern (`'**'`) matches directories recursively:
+The double-asterisk pattern (`'**'`) matches directories recursively,
+not following symbolic links to directories:
+
 
 ```ruby
 # Find all entries everywhere ending with '.ja'.
@@ -258,13 +310,51 @@ Pathname('.').glob('test/ruby/**/*.rb').take(3)
 #     #<Pathname:test/ruby/box/a.1_1_0.rb>]
 ```
 
+The double-asterisk pattern matches directories recursively
+only when followed by the slash character `'/'`;
+otherwise it is equivalent to pattern `'*'`:
+
+```ruby
+Dir.glob('**') == Dir.glob('*') # => true
+```
+
+### Recursive Directory Matching (`'***'`)
+
+The triple-asterisk pattern (`'***'`) matches directories recursively,
+following symbolic links to directories without limiting their number.
+
+To avoid cycles, a symbolic link is not followed
+if it points to an already-traversed directory.
+The link itself can still match.
+
+Different paths to the same directory are searched independently.
+
+Like `'**'`, `'***'` is recursive only when it is an entire path component
+followed by `'/'`.  Otherwise, its asterisks are ordinary wildcards:
+
+```ruby
+Dir.glob('***/test.rb') # Also searches through directory symlinks.
+Dir.glob('***') == Dir.glob('*') # => true
+Dir.glob('foo***/bar') == Dir.glob('foo*/bar') # => true
+```
+
+A pattern ending with `'/'` matches directory names only;
+each matched name ends with `'/'`:
+
+```ruby
+# Find the directories at the top level.
+Dir.glob('*/').take(3)  # => ["basictest/", "benchmark/", "bin/"]
+
+# Find all directories everywhere.
+Dir.glob('**/').take(3) # => ["basictest/", "benchmark/", "benchmark/gc/"]
+```
+
 The pattern may be escaped:
 
 ```ruby
 Dir.glob('\**/*.rb')           # => []
 Pathname('.').glob('\**/*.rb') # => []
 ```
-
 
 ### Escape (`'\'`)
 
@@ -282,6 +372,22 @@ Pathname('.').glob('\?')               # => []
 Pathname('.').glob('\[efgh][abcd]')    # => []
 Pathname('.').glob('\[k-m][h-j][a-c]') # => []
 Pathname('.').glob('\**/*.rb')         # => []
+```
+
+Note that the backslash escapes the following character on Windows as well,
+and therefore cannot be used as a path separator in the pattern;
+`Dir.glob('C:\Users\*')` matches nothing.
+Write the pattern with forward slashes instead:
+
+```ruby
+Dir.glob('C:/Users/*')
+```
+
+A Windows path taken from an external source (such as an environment variable)
+may be converted for use as a pattern:
+
+```ruby
+pattern = path.tr('\\', '/')
 ```
 
 ## Keyword Arguments
@@ -313,6 +419,8 @@ Pathname('lib').glob('*').take(3)
 Pathname('lib/net').glob('*').take(3)
 # => [#<Pathname:lib/net/http>, #<Pathname:lib/net/http.rb>, #<Pathname:lib/net/https.rb>]
 ```
+
+Note that the base directory is not prepended to the entry names in the result.
 
 ### `flags`
 
@@ -374,6 +482,11 @@ Pathname('.').glob('\*').size                     # => 0
 Pathname('.').glob('\*', File::FNM_NOESCAPE).size # => 0
 ```
 
+Note that on Windows this flag does not make the backslash usable
+as a path separator in the pattern;
+the backslash is then matched as an ordinary character,
+which cannot occur in an entry name.
+
 #### Constant File::FNM_SHORTNAME
 
 By default, Windows shortname matching is disabled;
@@ -401,4 +514,3 @@ Pathname('.').glob('*').take(3)
 Pathname('.').glob('*', sort: false).take(3)
 # => [#<Pathname:gc.rb>, #<Pathname:yjit.rb>, #<Pathname:iseq.h>]
 ```
-

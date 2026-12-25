@@ -34,6 +34,11 @@ impl<T: Copy + PartialEq + Default, const N: usize> Distribution<T, N> {
         self.other = self.other.saturating_add(1);
     }
 
+    /// Count an item without recording it, as if all buckets were taken by other items.
+    pub fn observe_other(&mut self) {
+        self.other = self.other.saturating_add(1);
+    }
+
     /// Keep the highest counted bucket at index 0
     fn bubble_up(&mut self) {
         if N == 0 { return; }
@@ -75,12 +80,35 @@ enum DistributionKind {
 pub struct DistributionSummary<T: Copy + PartialEq + Default + std::fmt::Debug, const N: usize> {
     kind: DistributionKind,
     buckets: [T; N],
+    /// Number of buckets with count>0.
+    num_buckets: usize,
     // TODO(max): Determine if we need some notion of stability
 }
 
 const SKEW_THRESHOLD: f64 = 0.75;
 
 impl<T: Copy + PartialEq + Default + std::fmt::Debug, const N: usize> DistributionSummary<T, N> {
+    pub fn empty() -> Self {
+        Self { kind: DistributionKind::Empty, buckets: [Default::default(); N], num_buckets: 0 }
+    }
+
+    /// Construct a monomorphic summary from the single entry `item`.
+    pub fn monomorphic(item: T) -> Self {
+        assert!(N > 0, "need at least one bucket");
+        let mut buckets = [Default::default(); N];
+        buckets[0] = item;
+        Self { kind: DistributionKind::Monomorphic, buckets, num_buckets: 1 }
+    }
+
+    /// Construct a polymorphic summary from the entries `items`, most frequent first.
+    pub fn polymorphic(items: &[T]) -> Self {
+        assert!(items.len() > 1, "need at least two entries");
+        assert!(items.len() <= N, "too many entries");
+        let mut buckets = [Default::default(); N];
+        buckets[..items.len()].copy_from_slice(items);
+        Self { kind: DistributionKind::Polymorphic, buckets, num_buckets: items.len() }
+    }
+
     pub fn new(dist: &Distribution<T, N>) -> Self {
         #[cfg(debug_assertions)]
         {
@@ -109,7 +137,8 @@ impl<T: Copy + PartialEq + Default + std::fmt::Debug, const N: usize> Distributi
                 DistributionKind::Megamorphic
             }
         };
-        Self { kind, buckets: dist.buckets }
+        let num_buckets = dist.counts.iter().take_while(|&&count| count > 0).count();
+        Self { kind, buckets: dist.buckets, num_buckets }
     }
 
     pub fn is_monomorphic(&self) -> bool {
@@ -137,8 +166,9 @@ impl<T: Copy + PartialEq + Default + std::fmt::Debug, const N: usize> Distributi
         self.buckets[idx]
     }
 
+    /// The buckets with count>0, most frequent bucket first.
     pub fn buckets(&self) -> &[T] {
-        &self.buckets
+        &self.buckets[..self.num_buckets]
     }
 }
 
@@ -223,6 +253,23 @@ mod distribution_tests {
         assert_eq!(summary.kind, DistributionKind::Polymorphic);
         assert_eq!(summary.buckets[0], 11);
         assert_eq!(summary.buckets[1], 10);
+    }
+
+    #[test]
+    fn summary_buckets_returns_only_buckets_in_use() {
+        let mut dist = Distribution::<usize, 4>::new();
+        assert_eq!(DistributionSummary::new(&dist).buckets(), &[] as &[usize]);
+        dist.observe(0);
+        assert_eq!(DistributionSummary::new(&dist).buckets(), &[0]);
+        dist.observe(11);
+        dist.observe(11);
+        assert_eq!(DistributionSummary::new(&dist).buckets(), &[11, 0]);
+        for item in 12..20 {
+            dist.observe(item);
+        }
+        assert_eq!(DistributionSummary::new(&dist).buckets(), &[11, 0, 12, 13]);
+        assert_eq!(DistributionSummary::<usize, 4>::empty().buckets(), &[] as &[usize]);
+        assert_eq!(DistributionSummary::<usize, 4>::monomorphic(7).buckets(), &[7]);
     }
 
     #[test]

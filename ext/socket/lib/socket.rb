@@ -2,12 +2,17 @@
 
 require 'socket.so'
 
-unless IO.method_defined?(:wait_writable, false)
-  # It's only required on older Rubies < v3.2:
-  require 'io/wait'
-end
-
 class Addrinfo
+  # :stopdoc:
+  # Windows signals a failed connect(2) through the exceptfds of select(2)
+  # only.  Elsewhere the priority event would just take the wait off the M:N
+  # thread scheduler, which refuses any event but readable and writable.
+  # [Bug #18661]
+  CONNECT_EVENTS = IO::WRITABLE |
+    (/mswin|mingw|cygwin/.match?(RUBY_PLATFORM) ? IO::PRIORITY : 0)
+  private_constant :CONNECT_EVENTS
+  # :startdoc:
+
   # creates an Addrinfo object from the arguments.
   #
   # The arguments are interpreted as similar to self.
@@ -61,8 +66,15 @@ class Addrinfo
         when 0 # success or EISCONN, other errors raise
           break
         when :wait_writable
-          sock.wait_writable(timeout) or
+          sock.wait(CONNECT_EVENTS, timeout) or
             raise Errno::ETIMEDOUT, "user specified timeout for #{self.ip_address}:#{self.ip_port}"
+          # Check SO_ERROR instead of relying on the connect_nonblock retry;
+          # some kernels (e.g. Darwin 27) answer the retry connect(2) with
+          # EISCONN even when the connection has failed.  [Bug #22223]
+          err = sock.getsockopt(Socket::SOL_SOCKET, Socket::SO_ERROR).int
+          unless err.zero?
+            raise SystemCallError.new("connect(2) for #{self.ip_address}:#{self.ip_port}", err)
+          end
         end while true
       else
         sock.connect(self)
@@ -338,13 +350,15 @@ class BasicSocket < IO
   # it may mean an empty packet was received, as the underlying API makes
   # it impossible to distinguish these two cases.
   #
-  # === Parameters
+  # **Parameters**
+  #
   # * +maxlen+ - the number of bytes to receive from the socket
   # * +flags+ - zero or more of the +MSG_+ options
   # * +buf+ - destination String buffer
   # * +options+ - keyword hash, supporting `exception: false`
   #
-  # === Example
+  # **Example**
+  #
   # 	serv = TCPServer.new("127.0.0.1", 0)
   # 	af, port, host, addr = serv.addr
   # 	c = TCPSocket.new(addr, port)
@@ -371,8 +385,7 @@ class BasicSocket < IO
   # that recv_nonblock should not raise an IO::WaitReadable exception, but
   # return the symbol +:wait_readable+ instead.
   #
-  # === See
-  # * Socket#recvfrom
+  # See Socket#recvfrom.
   def recv_nonblock(len, flag = 0, str = nil, exception: true)
     __recv_nonblock(len, flag, str, exception)
   end
@@ -607,8 +620,8 @@ class Socket < BasicSocket
   private_constant :CONNECTION_ATTEMPT_DELAY
 
   ADDRESS_FAMILIES = {
-    ipv6: Socket::AF_INET6,
-    ipv4: Socket::AF_INET
+    **({ipv6: AF_INET6} if const_defined?(:AF_INET6)),
+    ipv4: AF_INET,
   }.freeze
   private_constant :ADDRESS_FAMILIES
 
@@ -707,7 +720,7 @@ class Socket < BasicSocket
 
     if resolving_family_names.size == 1
       family_name = resolving_family_names.first
-      addrinfos = Addrinfo.getaddrinfo(host, port, ADDRESS_FAMILIES[:family_name], :STREAM, timeout: open_timeout || resolv_timeout)
+      addrinfos = Addrinfo.getaddrinfo(host, port, ADDRESS_FAMILIES[family_name], :STREAM, timeout: open_timeout || resolv_timeout)
       resolution_store.add_resolved(family_name, addrinfos)
       hostname_resolution_result = nil
       hostname_resolution_notifier = nil

@@ -20,6 +20,8 @@
 #include "internal/proc.h"
 #include "internal/rational.h"
 #include "internal/re.h"
+#include "internal/set.h"
+#include "internal/util.h"
 #include "ruby/util.h"
 #include "ruby_assert.h"
 #include "symbol.h"
@@ -74,7 +76,7 @@ enum_yield(int argc, VALUE ary)
 static VALUE
 enum_yield_array(VALUE ary)
 {
-    long len = RARRAY_LEN(ary);
+    rb_len_t len = RARRAY_LEN(ary);
 
     if (len > 1)
         return rb_yield_force_blockarg(ary);
@@ -221,10 +223,9 @@ imemo_count_up(struct MEMO *memo)
         RUBY_ASSERT(RB_TYPE_P(memo->u3.value, T_BIGNUM));
         MEMO_V3_SET(memo, rb_int_succ(memo->u3.value));
     }
-    else if (++memo->u3.cnt == 0) {
+    else if (++memo->u3.ucnt == 0) {
         /* overflow */
-        unsigned long buf[2] = {0, 1};
-        MEMO_V3_SET(memo, rb_big_unpack(buf, 2));
+        MEMO_V3_SET(memo, rb_int_succ(ULEN2NUM(RB_ULEN_MAX)));
     }
 }
 
@@ -236,7 +237,7 @@ imemo_count_value(struct MEMO *memo)
         return memo->u3.value;
     }
     else {
-        return ULONG2NUM(memo->u3.cnt);
+        return ULEN2NUM(memo->u3.ucnt);
     }
 }
 
@@ -305,10 +306,13 @@ enum_count(int argc, VALUE *argv, VALUE obj)
     VALUE item = Qnil;
     struct MEMO *memo;
     rb_block_call_func *func;
+    long flags = 0;
 
     if (argc == 0) {
         if (rb_block_given_p()) {
             func = count_iter_i;
+            if (rb_block_pair_yield_optimizable())
+                flags = RB_BLOCK_NO_USE_PACKED_ARGS;
         }
         else {
             func = count_all_i;
@@ -323,7 +327,7 @@ enum_count(int argc, VALUE *argv, VALUE obj)
     }
 
     memo = rb_imemo_memo_new(item, 0, 0);
-    rb_block_call(obj, id_each, 0, 0, func, (VALUE)memo);
+    rb_block_call2(obj, id_each, 0, 0, func, (VALUE)memo, flags);
     return imemo_count_value(memo);
 }
 
@@ -478,6 +482,16 @@ enum_find_index(int argc, VALUE *argv, VALUE obj)
 }
 
 static VALUE
+find_all_i_fast(RB_BLOCK_CALL_FUNC_ARGLIST(i, ary))
+{
+    if (RTEST(rb_yield_values2(argc, argv))) {
+        ENUM_WANT_SVALUE();
+        rb_ary_push(ary, i);
+    }
+    return Qnil;
+}
+
+static VALUE
 find_all_i(RB_BLOCK_CALL_FUNC_ARGLIST(i, ary))
 {
     ENUM_WANT_SVALUE();
@@ -494,22 +508,22 @@ enum_size(VALUE self, VALUE args, VALUE eobj)
     return rb_check_funcall_default(self, id_size, 0, 0, Qnil);
 }
 
-static long
-limit_by_enum_size(VALUE obj, long n)
+static rb_len_t
+limit_by_enum_size(VALUE obj, rb_len_t n)
 {
-    unsigned long limit;
+    rb_ulen_t limit;
     VALUE size = rb_check_funcall(obj, id_size, 0, 0);
     if (!FIXNUM_P(size)) return n;
     limit = FIX2ULONG(size);
-    return ((unsigned long)n > limit) ? (long)limit : n;
+    return ((rb_ulen_t)n > limit) ? (rb_len_t)limit : n;
 }
 
 static int
-enum_size_over_p(VALUE obj, long n)
+enum_size_over_p(VALUE obj, rb_len_t n)
 {
     VALUE size = rb_check_funcall(obj, id_size, 0, 0);
     if (!FIXNUM_P(size)) return 0;
-    return ((unsigned long)n > FIX2ULONG(size));
+    return ((rb_ulen_t)n > FIX2ULONG(size));
 }
 
 /*
@@ -524,7 +538,7 @@ enum_size_over_p(VALUE obj, long n)
  *
  *   (0..9).select {|element| element % 3 == 0 } # => [0, 3, 6, 9]
  *   a = {foo: 0, bar: 1, baz: 2}.select {|key, value| key.start_with?('b') }
- *   a # => {:bar=>1, :baz=>2}
+ *   a # => {bar: 1, baz: 2}
  *
  * With no block given, returns an Enumerator.
  *
@@ -538,7 +552,10 @@ enum_find_all(VALUE obj)
     RETURN_SIZED_ENUMERATOR(obj, 0, 0, enum_size);
 
     ary = rb_ary_new();
-    rb_block_call(obj, id_each, 0, 0, find_all_i, ary);
+    if (rb_block_pair_yield_optimizable())
+        rb_block_call2(obj, id_each, 0, 0, find_all_i_fast, ary, RB_BLOCK_NO_USE_PACKED_ARGS);
+    else
+        rb_block_call(obj, id_each, 0, 0, find_all_i, ary);
 
     return ary;
 }
@@ -579,7 +596,8 @@ enum_filter_map(VALUE obj)
     RETURN_SIZED_ENUMERATOR(obj, 0, 0, enum_size);
 
     ary = rb_ary_new();
-    rb_block_call(obj, id_each, 0, 0, filter_map_i, ary);
+    rb_block_call2(obj, id_each, 0, 0, filter_map_i, ary,
+                   rb_block_pair_yield_optimizable() ? RB_BLOCK_NO_USE_PACKED_ARGS : 0);
 
     return ary;
 }
@@ -718,7 +736,8 @@ enum_flat_map(VALUE obj)
     RETURN_SIZED_ENUMERATOR(obj, 0, 0, enum_size);
 
     ary = rb_ary_new();
-    rb_block_call(obj, id_each, 0, 0, flat_map_i, ary);
+    rb_block_call2(obj, id_each, 0, 0, flat_map_i, ary,
+                   rb_block_pair_yield_optimizable() ? RB_BLOCK_NO_USE_PACKED_ARGS : 0);
 
     return ary;
 }
@@ -777,13 +796,13 @@ enum_to_h_ii(RB_BLOCK_CALL_FUNC_ARGLIST(i, hash))
  *  returns a hash each of whose entries is the key-value pair
  *  formed from one of those arrays:
  *
- *    [[:foo, 0], [:bar, 1], [:baz, 2]].to_h # => {:foo=>0, :bar=>1, :baz=>2}
+ *    [[:foo, 0], [:bar, 1], [:baz, 2]].to_h # => {foo: 0, bar: 1, baz: 2}
  *
  *  When a block is given, the block is called with each element of +self+;
  *  the block should return a 2-element array which becomes a key-value pair
  *  in the returned hash:
  *
- *    (0..3).to_h {|i| [i, i ** 2]} # => {0=>0, 1=>1, 2=>4, 3=>9}
+ *    (0..3).to_h {|i| [i, i ** 2]} # => {0 => 0, 1 => 1, 2 => 4, 3 => 9}
  *
  *  Raises an exception if an element of +self+ is not a 2-element array,
  *  and a block is not passed.
@@ -841,7 +860,8 @@ ary_inject_op(VALUE ary, VALUE init, VALUE op)
 {
     ID id;
     VALUE v, e;
-    long i, n;
+    rb_len_t i;
+    long n;
 
     if (RARRAY_LEN(ary) == 0)
         return UNDEF_P(init) ? Qnil : init;
@@ -1020,7 +1040,7 @@ ary_inject_op(VALUE ary, VALUE init, VALUE op)
  *      end
  *
  *      position = "nnneesw".chars.reduce(Turtle.new, :move)
- *      position  #=>> #<Turtle:0x00000001052f4698 @y=2, @x=1>
+ *      position  #=> #<Turtle:0x00000001052f4698 @y=2, @x=1>
  *
  *  <b>Third Shortcut: Reducer With no Initial Value</b>
  *
@@ -1436,6 +1456,22 @@ sort_by_i(RB_BLOCK_CALL_FUNC_ARGLIST(i, _data))
     return Qnil;
 }
 
+static void
+sort_by_reentered(VALUE ary)
+{
+    if (RBASIC(ary)->klass) {
+        rb_raise(rb_eRuntimeError, "sort_by reentered");
+    }
+}
+
+static int
+sort_by_cmpint(VALUE ary, VALUE cmp, VALUE a, VALUE b)
+{
+    int ret = rb_cmpint(cmp, a, b);
+    sort_by_reentered(ary);
+    return ret;
+}
+
 static int
 sort_by_cmp(const void *ap, const void *bp, void *data)
 {
@@ -1443,14 +1479,14 @@ sort_by_cmp(const void *ap, const void *bp, void *data)
     VALUE b;
     VALUE ary = (VALUE)data;
 
-    if (RBASIC(ary)->klass) {
-        rb_raise(rb_eRuntimeError, "sort_by reentered");
-    }
+    sort_by_reentered(ary);
 
     a = *(VALUE *)ap;
     b = *(VALUE *)bp;
 
+#define rb_cmpint(cmp, a, b) sort_by_cmpint(ary, cmp, a, b)
     return OPTIMIZED_CMP(a, b);
+#undef rb_cmpint
 }
 
 
@@ -1713,12 +1749,12 @@ enum_sort_by(VALUE obj)
 {
     VALUE ary, buf;
     struct MEMO *memo;
-    long i;
+    rb_len_t i;
     struct sort_by_data *data;
 
     RETURN_SIZED_ENUMERATOR(obj, 0, 0, enum_size);
 
-    if (RB_TYPE_P(obj, T_ARRAY) && RARRAY_LEN(obj) <= LONG_MAX/2) {
+    if (RB_TYPE_P(obj, T_ARRAY) && RARRAY_LEN(obj) <= RB_LEN_MAX/2) {
         ary = rb_ary_new2(RARRAY_LEN(obj)*2);
     }
     else {
@@ -1738,8 +1774,8 @@ enum_sort_by(VALUE obj)
     rb_block_call(obj, id_each, 0, 0, sort_by_i, (VALUE)memo);
     ary = data->ary;
     buf = data->buf;
+    rb_ary_resize(buf, data->n*2);
     if (data->n) {
-        rb_ary_resize(buf, data->n*2);
         rb_ary_concat(ary, buf);
     }
     if (RARRAY_LEN(ary) > 2) {
@@ -1749,9 +1785,7 @@ enum_sort_by(VALUE obj)
                                                    (struct rb_uniform_sort_data*)(ptr + RARRAY_LEN(ary))));
         }
         else {
-            RARRAY_PTR_USE(ary, ptr,
-                           ruby_qsort(ptr, RARRAY_LEN(ary)/2, 2*sizeof(VALUE),
-                                      sort_by_cmp, (void *)ary));
+            rb_ary_merge_sort(ary, RARRAY_LEN(ary)/2, 2, sort_by_cmp, (void *)ary);
         }
     }
     if (RBASIC(ary)->klass) {
@@ -1945,23 +1979,34 @@ DEFINE_ENUMFUNCS(one)
 }
 
 struct nmin_data {
-    long n;
-    long bufmax;
-    long curlen;
     VALUE buf;
     VALUE limit;
+    rb_len_t n;
+    rb_len_t bufmax;
+    rb_len_t curlen;
+    rb_len_t mod_count; /* number of times buf was modified */
     int (*cmpfunc)(const void *, const void *, void *);
     int rev: 1; /* max if 1 */
     int by: 1; /* min_by if 1 */
+    unsigned int finished: 1; /* #each has returned */
 };
 
-static VALUE
-cmpint_reenter_check(struct nmin_data *data, VALUE val)
+NORETURN(static void nmin_reentered(struct nmin_data *data));
+
+static void
+nmin_reentered(struct nmin_data *data)
 {
+    rb_raise(rb_eRuntimeError, "%s%s reentered",
+             data->rev ? "max" : "min",
+             data->by ? "_by" : "");
+}
+
+static int
+cmpint_reenter_check(struct nmin_data *data, VALUE cmp, VALUE a, VALUE b)
+{
+    int val = rb_cmpint(cmp, a, b);
     if (RBASIC(data->buf)->klass) {
-        rb_raise(rb_eRuntimeError, "%s%s reentered",
-                 data->rev ? "max" : "min",
-                 data->by ? "_by" : "");
+        nmin_reentered(data);
     }
     return val;
 }
@@ -1971,7 +2016,7 @@ nmin_cmp(const void *ap, const void *bp, void *_data)
 {
     struct nmin_data *data = (struct nmin_data *)_data;
     VALUE a = *(const VALUE *)ap, b = *(const VALUE *)bp;
-#define rb_cmpint(cmp, a, b) rb_cmpint(cmpint_reenter_check(data, (cmp)), a, b)
+#define rb_cmpint(cmp, a, b) cmpint_reenter_check(data, cmp, a, b)
     return OPTIMIZED_CMP(a, b);
 #undef rb_cmpint
 }
@@ -1982,22 +2027,22 @@ nmin_block_cmp(const void *ap, const void *bp, void *_data)
     struct nmin_data *data = (struct nmin_data *)_data;
     VALUE a = *(const VALUE *)ap, b = *(const VALUE *)bp;
     VALUE cmp = rb_yield_values(2, a, b);
-    cmpint_reenter_check(data, cmp);
-    return rb_cmpint(cmp, a, b);
+    return cmpint_reenter_check(data, cmp, a, b);
 }
 
 static void
 nmin_filter(struct nmin_data *data)
 {
-    long n;
+    rb_len_t n;
     VALUE *beg;
     int eltsize;
-    long numelts;
+    rb_len_t numelts;
 
-    long left, right;
-    long store_index;
+    rb_len_t left, right;
+    rb_len_t store_index;
 
-    long i, j;
+    rb_len_t i, j;
+    rb_len_t mod_count = data->mod_count;
 
     if (data->curlen <= data->n)
         return;
@@ -2020,8 +2065,8 @@ nmin_filter(struct nmin_data *data)
 } while (0)
 
     while (1) {
-        long pivot_index = left + (right-left)/2;
-        long num_pivots = 1;
+        rb_len_t pivot_index = left + (right-left)/2;
+        rb_len_t num_pivots = 1;
 
         SWAP(pivot_index, right);
         pivot_index = right;
@@ -2030,6 +2075,10 @@ nmin_filter(struct nmin_data *data)
         i = left;
         while (i <= right-num_pivots) {
             int c = data->cmpfunc(GETPTR(i), GETPTR(pivot_index), data);
+            /* The comparison may have called the block, which #each can
+             * retain, and the block modifies buf: beg would be stale. */
+            if (data->mod_count != mod_count)
+                nmin_reentered(data);
             if (data->rev)
                 c = -c;
             if (c == 0) {
@@ -2066,16 +2115,14 @@ nmin_filter(struct nmin_data *data)
 
     data->limit = RARRAY_AREF(data->buf, store_index*eltsize); /* the last pivot */
     data->curlen = data->n;
+    data->mod_count++;
     rb_ary_resize(data->buf, data->n * eltsize);
 }
 
 static VALUE
-nmin_i(RB_BLOCK_CALL_FUNC_ARGLIST(i, _data))
+nmin_i_ary(VALUE i, struct nmin_data *data, int argc)
 {
-    struct nmin_data *data = (struct nmin_data *)_data;
     VALUE cmpv;
-
-    ENUM_WANT_SVALUE();
 
     if (data->by)
         cmpv = enum_yield(argc, i);
@@ -2090,6 +2137,10 @@ nmin_i(RB_BLOCK_CALL_FUNC_ARGLIST(i, _data))
             return Qnil;
     }
 
+    if (data->finished)
+        return Qnil;
+
+    data->mod_count++;
     if (data->by)
         rb_ary_push(data->buf, cmpv);
     rb_ary_push(data->buf, i);
@@ -2103,21 +2154,30 @@ nmin_i(RB_BLOCK_CALL_FUNC_ARGLIST(i, _data))
     return Qnil;
 }
 
+static VALUE
+nmin_i(RB_BLOCK_CALL_FUNC_ARGLIST(i, data))
+{
+    ENUM_WANT_SVALUE();
+
+    return nmin_i_ary(i, MEMO_FOR(struct nmin_data, data), argc);
+}
+
 VALUE
 rb_nmin_run(VALUE obj, VALUE num, int by, int rev, int ary)
 {
     VALUE result;
     struct nmin_data data;
 
-    data.n = NUM2LONG(num);
+    data.n = NUM2LEN(num);
     if (data.n < 0)
-        rb_raise(rb_eArgError, "negative size (%ld)", data.n);
+        rb_raise(rb_eArgError, "negative size (%"PRIdLEN")", data.n);
     if (data.n == 0)
         return rb_ary_new2(0);
-    if (LONG_MAX/4/(by ? 2 : 1) < data.n)
+    if (RB_LEN_MAX/4/(by ? 2 : 1) < data.n)
         rb_raise(rb_eArgError, "too big size");
     data.bufmax = data.n * 4;
     data.curlen = 0;
+    data.mod_count = 0;
     data.buf = rb_ary_hidden_new(data.bufmax * (by ? 2 : 1));
     data.limit = Qundef;
     data.cmpfunc = by ? nmin_cmp :
@@ -2125,26 +2185,30 @@ rb_nmin_run(VALUE obj, VALUE num, int by, int rev, int ary)
                    nmin_cmp;
     data.rev = rev;
     data.by = by;
+    data.finished = 0;
+
+    VALUE memo;
+    struct nmin_data *m = &data;
+    if (!ary || data.cmpfunc == nmin_block_cmp) {
+        *(m = NEW_PARTIAL_MEMO_FOR(struct nmin_data, memo, n)) = data;
+    }
     if (ary) {
-        long i;
+        rb_len_t i;
         for (i = 0; i < RARRAY_LEN(obj); i++) {
-            VALUE args[1];
-            args[0] = RARRAY_AREF(obj, i);
-            nmin_i(obj, (VALUE)&data, 1, args, Qundef);
+            nmin_i_ary(RARRAY_AREF(obj, i), m, 1);
         }
     }
     else {
-        rb_block_call(obj, id_each, 0, 0, nmin_i, (VALUE)&data);
+        rb_block_call(obj, id_each, 0, 0, nmin_i, memo);
     }
-    nmin_filter(&data);
-    result = data.buf;
+
+    m->finished = 1;
+    result = m->buf;
+    nmin_filter(m);
     if (by) {
-        long i;
+        rb_len_t i;
+        rb_ary_merge_sort(result, RARRAY_LEN(result)/2, 2, m->cmpfunc, (void *)m);
         RARRAY_PTR_USE(result, ptr, {
-            ruby_qsort(ptr,
-                       RARRAY_LEN(result)/2,
-                       sizeof(VALUE)*2,
-                       data.cmpfunc, (void *)&data);
             for (i=1; i<RARRAY_LEN(result); i+=2) {
                 ptr[i/2] = ptr[i];
             }
@@ -2152,15 +2216,13 @@ rb_nmin_run(VALUE obj, VALUE num, int by, int rev, int ary)
         rb_ary_resize(result, RARRAY_LEN(result)/2);
     }
     else {
-        RARRAY_PTR_USE(result, ptr, {
-            ruby_qsort(ptr, RARRAY_LEN(result), sizeof(VALUE),
-                       data.cmpfunc, (void *)&data);
-        });
+        rb_ary_merge_sort(result, RARRAY_LEN(result), 1, m->cmpfunc, (void *)m);
     }
     if (rev) {
         rb_ary_reverse(result);
     }
     RBASIC_SET_CLASS(result, rb_cArray);
+    RB_GC_GUARD(memo);
     return result;
 
 }
@@ -2684,6 +2746,9 @@ enum_minmax(VALUE obj)
         if (!UNDEF_P(m->last))
             minmax_i_update(m->last, m->last, m);
     }
+    /* m points into memo, and the last update may trigger GC, calling the
+     * block or #<=>, before m is read. */
+    RB_GC_GUARD(memo);
     if (!UNDEF_P(m->min)) {
         return rb_assoc_new(m->min, m->max);
     }
@@ -3010,17 +3075,17 @@ each_with_index_i(RB_BLOCK_CALL_FUNC_ARGLIST(_, index))
  *
  *    h = {}
  *    (1..4).each_with_index {|element, i| h[element] = i } # => 1..4
- *    h # => {1=>0, 2=>1, 3=>2, 4=>3}
+ *    h # => {1 => 0, 2 => 1, 3 => 2, 4 => 3}
  *
  *    h = {}
  *    %w[a b c d].each_with_index {|element, i| h[element] = i }
  *    # => ["a", "b", "c", "d"]
- *    h # => {"a"=>0, "b"=>1, "c"=>2, "d"=>3}
+ *    h # => {"a" => 0, "b" => 1, "c" => 2, "d" => 3}
  *
  *    a = []
  *    h = {foo: 0, bar: 1, baz: 2}
  *    h.each_with_index {|element, i| a.push([i, element]) }
- *    # => {:foo=>0, :bar=>1, :baz=>2}
+ *    # => {foo: 0, bar: 1, baz: 2}
  *    a # => [[0, [:foo, 0]], [1, [:bar, 1]], [2, [:baz, 2]]]
  *
  *  With no block given, returns an Enumerator.
@@ -3067,7 +3132,7 @@ static VALUE
 enum_reverse_each(int argc, VALUE *argv, VALUE obj)
 {
     VALUE ary;
-    long len;
+    rb_len_t len;
 
     RETURN_SIZED_ENUMERATOR(obj, argc, argv, enum_size);
 
@@ -3075,7 +3140,7 @@ enum_reverse_each(int argc, VALUE *argv, VALUE obj)
 
     len = RARRAY_LEN(ary);
     while (len--) {
-        long nlen;
+        rb_len_t nlen;
         rb_yield(RARRAY_AREF(ary, len));
         nlen = RARRAY_LEN(ary);
         if (nlen < len) {
@@ -3142,17 +3207,17 @@ enum_each_entry(int argc, VALUE *argv, VALUE obj)
 }
 
 static VALUE
-add_int(VALUE x, long n)
+add_int(VALUE x, rb_len_t n)
 {
-    const VALUE y = LONG2NUM(n);
+    const VALUE y = LEN2NUM(n);
     if (RB_INTEGER_TYPE_P(x)) return rb_int_plus(x, y);
     return rb_funcallv(x, '+', 1, &y);
 }
 
 static VALUE
-div_int(VALUE x, long n)
+div_int(VALUE x, rb_len_t n)
 {
-    const VALUE y = LONG2NUM(n);
+    const VALUE y = LEN2NUM(n);
     if (RB_INTEGER_TYPE_P(x)) return rb_int_idiv(x, y);
     return rb_funcallv(x, id_div, 1, &y);
 }
@@ -3165,7 +3230,7 @@ each_slice_i(RB_BLOCK_CALL_FUNC_ARGLIST(i, m))
     struct MEMO *memo = MEMO_CAST(m);
     VALUE ary = memo->v1;
     VALUE v = Qnil;
-    long size = memo->u3.cnt;
+    rb_len_t size = memo->u3.cnt;
     ENUM_WANT_SVALUE();
 
     rb_ary_push(ary, i);
@@ -3188,7 +3253,7 @@ static VALUE
 enum_each_slice_size(VALUE obj, VALUE args, VALUE eobj)
 {
     VALUE n, size;
-    long slice_size = NUM2LONG(RARRAY_AREF(args, 0));
+    rb_len_t slice_size = NUM2LEN(RARRAY_AREF(args, 0));
     ID infinite_p;
     CONST_ID(infinite_p, "infinite?");
     if (slice_size <= 0) rb_raise(rb_eArgError, "invalid slice size");
@@ -3226,7 +3291,7 @@ enum_each_slice_size(VALUE obj, VALUE args, VALUE eobj)
 static VALUE
 enum_each_slice(VALUE obj, VALUE n)
 {
-    long size = NUM2LONG(n);
+    rb_len_t size = NUM2LEN(n);
     VALUE ary;
     struct MEMO *memo;
     int arity;
@@ -3250,7 +3315,7 @@ each_cons_i(RB_BLOCK_CALL_FUNC_ARGLIST(i, args))
     struct MEMO *memo = MEMO_CAST(args);
     VALUE ary = memo->v1;
     VALUE v = Qnil;
-    long size = memo->u3.cnt;
+    rb_len_t size = memo->u3.cnt;
     ENUM_WANT_SVALUE();
 
     if (RARRAY_LEN(ary) == size) {
@@ -3271,7 +3336,7 @@ enum_each_cons_size(VALUE obj, VALUE args, VALUE eobj)
 {
     const VALUE zero = LONG2FIX(0);
     VALUE n, size;
-    long cons_size = NUM2LONG(RARRAY_AREF(args, 0));
+    rb_len_t cons_size = NUM2LEN(RARRAY_AREF(args, 0));
     if (cons_size <= 0) rb_raise(rb_eArgError, "invalid size");
 
     size = enum_size(obj, 0, 0);
@@ -3304,7 +3369,7 @@ enum_each_cons_size(VALUE obj, VALUE args, VALUE eobj)
 static VALUE
 enum_each_cons(VALUE obj, VALUE n)
 {
-    long size = NUM2LONG(n);
+    rb_len_t size = NUM2LEN(n);
     struct MEMO *memo;
     int arity;
 
@@ -3358,7 +3423,7 @@ zip_ary(RB_BLOCK_CALL_FUNC_ARGLIST(val, memoval))
     struct MEMO *memo = (struct MEMO *)memoval;
     VALUE result = memo->v1;
     VALUE args = memo->v2;
-    long n = memo->u3.cnt++;
+    rb_len_t n = memo->u3.cnt++;
     VALUE tmp;
     int i;
 
@@ -3576,7 +3641,7 @@ enum_take(VALUE obj, VALUE n)
 {
     struct MEMO *memo;
     VALUE result;
-    long len = NUM2LONG(n);
+    rb_len_t len = NUM2LEN(n);
 
     if (len < 0) {
         rb_raise(rb_eArgError, "attempt to take negative size");
@@ -3665,7 +3730,7 @@ enum_drop(VALUE obj, VALUE n)
 {
     VALUE result;
     struct MEMO *memo;
-    long len = NUM2LONG(n);
+    rb_len_t len = NUM2LEN(n);
 
     if (len < 0) {
         rb_raise(rb_eArgError, "attempt to drop negative size");
@@ -3749,13 +3814,13 @@ cycle_i(RB_BLOCK_CALL_FUNC_ARGLIST(i, ary))
 static VALUE
 enum_cycle_size(VALUE self, VALUE args, VALUE eobj)
 {
-    long mul = 0;
+    rb_len_t mul = 0;
     VALUE n = Qnil;
     VALUE size;
 
     if (args && (RARRAY_LEN(args) > 0)) {
         n = RARRAY_AREF(args, 0);
-        if (!NIL_P(n)) mul = NUM2LONG(n);
+        if (!NIL_P(n)) mul = NUM2LEN(n);
     }
 
     size = enum_size(self, args, 0);
@@ -3763,7 +3828,7 @@ enum_cycle_size(VALUE self, VALUE args, VALUE eobj)
 
     if (NIL_P(n)) return DBL2NUM(HUGE_VAL);
     if (mul <= 0) return INT2FIX(0);
-    n = LONG2FIX(mul);
+    n = LEN2NUM(mul);
     return rb_funcallv(size, '*', 1, &n);
 }
 
@@ -3799,7 +3864,8 @@ enum_cycle(int argc, VALUE *argv, VALUE obj)
 {
     VALUE ary;
     VALUE nv = Qnil;
-    long n, i, len;
+    rb_len_t n;
+    rb_len_t i, len;
 
     rb_check_arity(argc, 0, 1);
 
@@ -3808,7 +3874,7 @@ enum_cycle(int argc, VALUE *argv, VALUE obj)
         n = -1;
     }
     else {
-        n = NUM2LONG(nv);
+        n = NUM2LEN(nv);
         if (n <= 0) return Qnil;
     }
     ary = rb_ary_new();
@@ -4074,6 +4140,9 @@ slicebefore_i(RB_BLOCK_CALL_FUNC_ARGLIST(yielder, enumerator))
     memo = MEMO_FOR(struct slicebefore_arg, arg);
     if (!NIL_P(memo->prev_elts))
         rb_funcallv(memo->yielder, id_lshift, 1, &memo->prev_elts);
+    /* &memo->prev_elts points into arg, and the call may trigger GC before
+     * it reads the argument. */
+    RB_GC_GUARD(arg);
     return Qnil;
 }
 
@@ -4320,6 +4389,9 @@ sliceafter_i(RB_BLOCK_CALL_FUNC_ARGLIST(yielder, enumerator))
     memo = MEMO_FOR(struct sliceafter_arg, arg);
     if (!NIL_P(memo->prev_elts))
         rb_funcallv(memo->yielder, id_lshift, 1, &memo->prev_elts);
+    /* &memo->prev_elts points into arg, and the call may trigger GC before
+     * it reads the argument. */
+    RB_GC_GUARD(arg);
     return Qnil;
 }
 
@@ -4451,6 +4523,9 @@ slicewhen_i(RB_BLOCK_CALL_FUNC_ARGLIST(yielder, enumerator))
     memo = MEMO_FOR(struct slicewhen_arg, arg);
     if (!NIL_P(memo->prev_elts))
         rb_funcallv(memo->yielder, id_lshift, 1, &memo->prev_elts);
+    /* &memo->prev_elts points into arg, and the call may trigger GC before
+     * it reads the argument. */
+    RB_GC_GUARD(arg);
     return Qnil;
 }
 
@@ -4749,7 +4824,7 @@ static VALUE
 enum_sum_i(RB_BLOCK_CALL_FUNC_ARGLIST(i, args))
 {
     ENUM_WANT_SVALUE();
-    sum_iter(i, (struct enum_sum_memo *) args);
+    sum_iter(i, MEMO_FOR(struct enum_sum_memo, args));
     return Qnil;
 }
 
@@ -4784,7 +4859,8 @@ int_range_sum(VALUE beg, VALUE end, int excl, VALUE init)
         a = rb_int_plus(rb_int_minus(end, beg), LONG2FIX(1));
         a = rb_int_mul(a, rb_int_plus(end, beg));
         a = rb_int_idiv(a, LONG2FIX(2));
-        return rb_int_plus(init, a);
+        /* Add init last, as sum_iter_normalize_memo does, so a Rational stays exact. */
+        return rb_int_plus(a, init);
     }
 
     return init;
@@ -4843,7 +4919,9 @@ enum_sum(int argc, VALUE* argv, VALUE obj)
     }
 
     if (RTEST(rb_range_values(obj, &beg, &end, &excl))) {
-        if (!memo.block_given && !memo.float_value &&
+        /* Other initial values are summed with #+ one element at a time. */
+        if (!memo.block_given &&
+                (RB_INTEGER_TYPE_P(memo.v) || RB_TYPE_P(memo.v, T_RATIONAL)) &&
                 (FIXNUM_P(beg) || RB_BIGNUM_TYPE_P(beg)) &&
                 (FIXNUM_P(end) || RB_BIGNUM_TYPE_P(end))) {
             return int_range_sum(beg, end, excl, memo.v);
@@ -4851,10 +4929,17 @@ enum_sum(int argc, VALUE* argv, VALUE obj)
     }
 
     if (RB_TYPE_P(obj, T_HASH) &&
-            rb_method_basic_definition_p(CLASS_OF(obj), id_each))
+        rb_method_basic_definition_p(CLASS_OF(obj), id_each)) {
         hash_sum(obj, &memo);
-    else
-        rb_block_call(obj, id_each, 0, 0, enum_sum_i, (VALUE)&memo);
+    }
+    else {
+        VALUE arg;
+        struct enum_sum_memo *m = NEW_PARTIAL_MEMO_FOR(struct enum_sum_memo, arg, n);
+        *m = memo;
+        rb_block_call(obj, id_each, 0, 0, enum_sum_i, arg);
+        memo = *m;
+        RB_GC_GUARD(arg);
+    }
 
     if (memo.float_value) {
         return DBL2NUM(memo.f + memo.c);
@@ -4870,10 +4955,10 @@ enum_sum(int argc, VALUE* argv, VALUE obj)
 }
 
 static VALUE
-uniq_func(RB_BLOCK_CALL_FUNC_ARGLIST(i, hash))
+uniq_func(RB_BLOCK_CALL_FUNC_ARGLIST(i, set))
 {
     ENUM_WANT_SVALUE();
-    rb_hash_add_new_element(hash, i, i);
+    rb_set_add_no_check(set, i);
     return Qnil;
 }
 
@@ -4909,14 +4994,19 @@ uniq_iter(RB_BLOCK_CALL_FUNC_ARGLIST(i, hash))
 static VALUE
 enum_uniq(VALUE obj)
 {
-    VALUE hash, ret;
-    rb_block_call_func *const func =
-        rb_block_given_p() ? uniq_iter : uniq_func;
-
-    hash = rb_obj_hide(rb_hash_new());
-    rb_block_call(obj, id_each, 0, 0, func, hash);
-    ret = rb_hash_values(hash);
-    rb_hash_clear(hash);
+    VALUE ret;
+    if (rb_block_given_p()) {
+        VALUE hash = rb_obj_hide(rb_hash_new());
+        rb_block_call(obj, id_each, 0, 0, uniq_iter, hash);
+        ret = rb_hash_values(hash);
+        rb_hash_clear(hash);
+    }
+    else {
+        VALUE set = rb_obj_hide(rb_set_new());
+        rb_block_call(obj, id_each, 0, 0, uniq_func, set);
+        ret = rb_set_to_a(set);
+        rb_set_clear(set);
+    }
     return ret;
 }
 
@@ -4986,6 +5076,7 @@ enum_compact(VALUE obj)
  * <i>Leading, trailing, or all elements</i>:
  *
  * - #to_a (aliased as #entries): Returns all elements.
+ * - #to_set: Returns a Set containing all elements.
  * - #first: Returns the first element or leading elements.
  * - #take: Returns a specified number of leading elements.
  * - #drop: Returns a specified number of trailing elements.

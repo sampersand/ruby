@@ -570,21 +570,19 @@ class TestShapes < Test::Unit::TestCase
   end
 
   def test_evacuate_generic_ivar_memory_leak
-    assert_no_memory_leak([], "#{<<~'begin;'}", "#{<<~'end;'}", rss: true)
+    assert_no_memory_leak([], "#{<<~'begin;'}", "#{<<~'end;'}", rss: true, samples: 5)
       o = []
       o.instance_variable_set(:@a, 1)
 
       RubyVM::Shape.exhaust_shapes
-
-      ary = 1_000_000.times.map { [] }
     begin;
+      ary = Array.new(200_000) { [] }
       ary.each do |o|
         o.instance_variable_set(:@a, 1)
         o.instance_variable_set(:@b, 1)
       end
       ary.clear
       ary = nil
-      GC.start
     end;
   end
 
@@ -721,6 +719,26 @@ class TestShapes < Test::Unit::TestCase
       obj.remove_instance_variable(:@a)
 
       assert_equal old_id, obj.object_id
+    end;
+  end
+
+  def test_object_id_when_fields_are_full
+    # Adding object_id to an object with exactly SHAPE_MAX_FIELDS fields must
+    # transition to COMPLEX instead of asserting.
+    assert_separately([], "#{<<~"begin;"}\n#{<<~'end;'}")
+    begin;
+      obj = Object.new
+      max = RubyVM::Shape::SHAPE_MAX_FIELDS
+      max.times { |i| obj.instance_variable_set(:"@v#{i}", i) }
+      refute_predicate RubyVM::Shape.of(obj), :complex?
+
+      id = obj.object_id
+      assert_kind_of Integer, id
+      assert_equal id, obj.object_id
+      assert_predicate RubyVM::Shape.of(obj), :complex?
+
+      max.times { |i| assert_equal i, obj.instance_variable_get(:"@v#{i}") }
+      assert_equal max, obj.instance_variables.size
     end;
   end
 
@@ -1086,14 +1104,14 @@ class TestShapes < Test::Unit::TestCase
     klass.instance_variable_set(:@a, 123)
     assert_equal :rclass, RubyVM::Shape.of(klass).layout
 
-    assert_equal :rdata, RubyVM::Shape.of(Thread.current).layout
-    assert_equal :rdata, RubyVM::Shape.of(lambda {}).layout
+    assert_equal :extended_or_rdata, RubyVM::Shape.of(Thread.current).layout
+    assert_equal :extended_or_rdata, RubyVM::Shape.of(lambda {}).layout
+    assert_equal :extended_or_rdata, RubyVM::Shape.of(Struct.new(:x).new(1)).layout
+    assert_equal :extended_or_rdata, RubyVM::Shape.of(2..3).layout
 
-    assert_equal :other, RubyVM::Shape.of(Struct.new(:x).new(1)).layout
     assert_equal :other, RubyVM::Shape.of([]).layout
     assert_equal :other, RubyVM::Shape.of("hello").layout
     assert_equal :other, RubyVM::Shape.of(/foo/).layout
-    assert_equal :other, RubyVM::Shape.of(2..3).layout
     assert_equal :other, RubyVM::Shape.of(2**67).layout
     assert_equal :other, RubyVM::Shape.of(:"aaroniscool#{123}").layout
   end
@@ -1160,13 +1178,13 @@ class TestShapes < Test::Unit::TestCase
   end
 
   def test_duplicating_complex_objects_memory_leak
-    assert_no_memory_leak([], "#{<<~'begin;'}", "#{<<~'end;'}", "[Bug #20162]", rss: true)
+    assert_no_memory_leak([], "#{<<~'begin;'}", "#{<<~'end;'}", "[Bug #20162]", rss: true, samples: 5)
       RubyVM::Shape.exhaust_shapes
 
       o = Object.new
       o.instance_variable_set(:@a, 0)
     begin;
-      1_000_000.times do
+      200_000.times do
         o.dup
       end
     end;

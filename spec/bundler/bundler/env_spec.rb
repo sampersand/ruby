@@ -117,6 +117,7 @@ RSpec.describe Bundler::Env do
       let(:output) { described_class.report(print_gemfile: true) }
 
       it "prints the config with redacted values" do
+        skip "temp dir is on a different drive than the source tree" if tmp_and_source_on_different_drives?
         expect(output).to include("https://localgemserver.test")
         expect(output).to include("user:[REDACTED]")
         expect(output).to_not include("user:pass")
@@ -131,9 +132,23 @@ RSpec.describe Bundler::Env do
       let(:output) { described_class.report(print_gemfile: true) }
 
       it "prints the config with redacted values" do
+        skip "temp dir is on a different drive than the source tree" if tmp_and_source_on_different_drives?
         expect(output).to include("https://localgemserver.test")
         expect(output).to include("[REDACTED]:x-oauth-basic")
         expect(output).to_not include("api_token:x-oauth-basic")
+      end
+    end
+
+    context "when there's bundler config with credentials in a mirror URL" do
+      before do
+        bundle "config set mirror.https://rubygems.org https://user:pass@localgemserver.test/"
+      end
+
+      let(:output) { described_class.report(print_gemfile: false, print_gemspecs: false) }
+
+      it "prints the config with redacted values" do
+        expect(output).to include("https://user:[REDACTED]@localgemserver.test/")
+        expect(output).to_not include("user:pass")
       end
     end
 

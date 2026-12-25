@@ -23,14 +23,18 @@
 #include "internal.h"
 #include "internal/box.h"
 #include "internal/class.h"
+#include "internal/error.h"
 #include "internal/eval.h"
+#include "internal/gc.h"
 #include "internal/hash.h"
 #include "internal/object.h"
 #include "internal/string.h"
 #include "internal/variable.h"
+#include "internal/vm.h"
 #include "ruby/st.h"
 #include "vm_core.h"
 #include "ruby/ractor.h"
+#include "ractor_core.h"
 #include "yjit.h"
 #include "zjit.h"
 
@@ -44,8 +48,6 @@
  * 2:    RCLASS_PRIME_CLASSEXT_WRITABLE
  *           This class's prime classext is the only classext and writable from any boxes.
  *           If unset, the prime classext is writable only from the root box.
- * 3:    RCLASS_IS_INITIALIZED
- *           Class has been initialized.
  * 4:    RCLASS_BOXABLE
  *           Is a builtin class that may be boxed. It larger than a normal class.
  */
@@ -69,8 +71,6 @@
  * 2:    RCLASS_PRIME_CLASSEXT_WRITABLE
  *           This module's prime classext is the only classext and writable from any boxes.
  *           If unset, the prime classext is writable only from the root box.
- * 3:    RCLASS_IS_INITIALIZED
- *           Module has been initialized.
  * 4:    RCLASS_BOXABLE
  *           Is a builtin class that may be boxed. It larger than a normal class.
  * 5:    RMODULE_IS_REFINEMENT
@@ -123,10 +123,6 @@ rb_iclass_classext_free(VALUE klass, rb_classext_t *ext, bool is_prime)
         rb_id_table_free(RCLASSEXT_M_TBL(ext));
     }
 
-    if (RCLASSEXT_CALLABLE_M_TBL(ext) != NULL) {
-        rb_id_table_free(RCLASSEXT_CALLABLE_M_TBL(ext));
-    }
-
     if (!is_prime) { // the prime classext will be freed with RClass
         SIZED_FREE(ext);
     }
@@ -138,10 +134,6 @@ iclass_free_orphan_classext(VALUE klass, rb_classext_t *ext)
     if (RCLASSEXT_ICLASS_IS_ORIGIN(ext) && !RCLASSEXT_ICLASS_ORIGIN_SHARED_MTBL(ext)) {
         /* Method table is not shared for origin iclasses of classes */
         rb_id_table_free(RCLASSEXT_M_TBL(ext));
-    }
-
-    if (RCLASSEXT_CALLABLE_M_TBL(ext) != NULL) {
-        rb_id_table_free(RCLASSEXT_CALLABLE_M_TBL(ext));
     }
 
     SIZED_FREE(ext);
@@ -207,23 +199,23 @@ duplicate_classext_m_tbl_i(ID key, VALUE value, void *data)
     return ID_TABLE_CONTINUE;
 }
 
-static struct rb_id_table *
-duplicate_classext_m_tbl(struct rb_id_table *orig, VALUE klass, bool init_missing)
+/* Fills ext's m_tbl with a copy of orig.  The table is stored on ext before it is filled
+ * so the GC, which can run at any allocation here, always sees the entries through klass.
+ * For an ICLASS it only marks the m_tbl when ICLASS_IS_ORIGIN is set, so set that first. */
+static void
+duplicate_classext_m_tbl(rb_classext_t *ext, struct rb_id_table *orig, VALUE klass, bool init_missing)
 {
-    struct rb_id_table *tbl;
     if (!orig) {
-        if (init_missing)
-            return rb_id_table_create(0);
-        else
-            return NULL;
+        RCLASSEXT_M_TBL(ext) = init_missing ? rb_id_table_create(0) : NULL;
+        return;
     }
-    tbl = rb_id_table_create(rb_id_table_size(orig));
+    struct rb_id_table *tbl = rb_id_table_create(rb_id_table_size(orig));
+    RCLASSEXT_M_TBL(ext) = tbl;
     struct duplicate_id_tbl_data data = {
         .tbl = tbl,
         .klass = klass,
     };
     rb_id_table_foreach(orig, duplicate_classext_m_tbl_i, &data);
-    return tbl;
 }
 
 static rb_const_entry_t *
@@ -235,7 +227,7 @@ duplicate_classext_const_entry(rb_const_entry_t *src, VALUE klass)
     dst->flag = src->flag;
     dst->line = src->line;
     RB_OBJ_WRITE(klass, &dst->value, src->value);
-    RB_OBJ_WRITE(klass, &dst->file, src->file);
+    RB_OBJ_WRITE(klass, &dst->u.file, src->u.file);
 
     return dst;
 }
@@ -288,18 +280,23 @@ class_duplicate_iclass_classext(VALUE iclass, rb_classext_t *mod_ext, const rb_b
 
     RCLASSEXT_BOX(ext) = box;
 
+    VM_ASSERT(FL_TEST_RAW(iclass, RCLASS_BOXABLE));
+    first_set = RCLASS_SET_BOX_CLASSEXT(iclass, box, ext);
+
     RCLASSEXT_SUPER(ext) = RCLASSEXT_SUPER(src);
+
+    RCLASSEXT_ICLASS_IS_ORIGIN(ext) = RCLASSEXT_ICLASS_IS_ORIGIN(src);
+    RCLASSEXT_ICLASS_ORIGIN_SHARED_MTBL(ext) = RCLASSEXT_ICLASS_ORIGIN_SHARED_MTBL(src);
 
     // See also: rb_include_class_new()
     if (RCLASSEXT_ICLASS_IS_ORIGIN(src) && !RCLASSEXT_ICLASS_ORIGIN_SHARED_MTBL(src)) {
-        RCLASSEXT_M_TBL(ext) = duplicate_classext_m_tbl(RCLASSEXT_M_TBL(src), iclass, true);
+        duplicate_classext_m_tbl(ext, RCLASSEXT_M_TBL(src), iclass, true);
     }
     else {
         RCLASSEXT_M_TBL(ext) = RCLASSEXT_M_TBL(mod_ext);
     }
 
     RCLASSEXT_CONST_TBL(ext) = RCLASSEXT_CONST_TBL(mod_ext);
-    RCLASSEXT_CVC_TBL(ext) = RCLASSEXT_CVC_TBL(mod_ext);
 
     // Those are cache and should be recreated when methods are called
     // RCLASSEXT_CALLABLE_M_TBL(ext) = NULL;
@@ -308,21 +305,15 @@ class_duplicate_iclass_classext(VALUE iclass, rb_classext_t *mod_ext, const rb_b
     // Subclasses/back-pointers are only in the prime classext.
 
     RCLASSEXT_SET_ORIGIN(ext, iclass, RCLASSEXT_ORIGIN(src));
-    RCLASSEXT_ICLASS_IS_ORIGIN(ext) = RCLASSEXT_ICLASS_IS_ORIGIN(src);
-    RCLASSEXT_ICLASS_ORIGIN_SHARED_MTBL(ext) = RCLASSEXT_ICLASS_ORIGIN_SHARED_MTBL(src);
-
     RCLASSEXT_SET_INCLUDER(ext, iclass, RCLASSEXT_INCLUDER(src));
 
-    VM_ASSERT(FL_TEST_RAW(iclass, RCLASS_BOXABLE));
-
-    first_set = RCLASS_SET_BOX_CLASSEXT(iclass, box, ext);
     if (first_set) {
         RCLASS_SET_PRIME_CLASSEXT_WRITABLE(iclass, false);
     }
 }
 
 rb_classext_t *
-rb_class_duplicate_classext(rb_classext_t *orig, VALUE klass, const rb_box_t *box)
+rb_class_duplicate_classext(rb_classext_t *orig, VALUE klass, const rb_box_t *box, int *first_set)
 {
     VM_ASSERT(RB_TYPE_P(klass, T_CLASS) || RB_TYPE_P(klass, T_MODULE) || RB_TYPE_P(klass, T_ICLASS));
 
@@ -331,14 +322,19 @@ rb_class_duplicate_classext(rb_classext_t *orig, VALUE klass, const rb_box_t *bo
 
     RCLASSEXT_BOX(ext) = box;
 
+    /* Everything made below is reachable only through this classext, so put
+     * it where the GC can find it before allocating any of it. */
+    *first_set = RCLASS_SET_BOX_CLASSEXT(klass, box, ext);
+
     RCLASSEXT_SUPER(ext) = RCLASSEXT_SUPER(orig);
 
-    RCLASSEXT_M_TBL(ext) = duplicate_classext_m_tbl(RCLASSEXT_M_TBL(orig), klass, dup_iclass);
     RCLASSEXT_ICLASS_IS_ORIGIN(ext) = true;
+    duplicate_classext_m_tbl(ext, RCLASSEXT_M_TBL(orig), klass, dup_iclass);
     RCLASSEXT_ICLASS_ORIGIN_SHARED_MTBL(ext) = false;
 
-    if (orig->fields_obj) {
-        RB_OBJ_WRITE(klass, &ext->fields_obj, rb_imemo_fields_clone(orig->fields_obj));
+    VALUE orig_fields_obj = RCLASSEXT_FIELDS_OBJ(orig);
+    if (orig_fields_obj) {
+        RCLASSEXT_SET_FIELDS_OBJ(klass, ext, rb_imemo_fields_clone(orig_fields_obj));
     }
 
     if (RCLASSEXT_SHARED_CONST_TBL(orig)) {
@@ -386,13 +382,13 @@ rb_class_duplicate_classext(rb_classext_t *orig, VALUE klass, const rb_box_t *bo
 
     if (dup_iclass) {
         /*
-         * ICLASS has the same m_tbl/const_tbl/cvc_tbl with the included module.
+         * ICLASS has the same m_tbl/const_tbl with the included module.
          * So the module's classext is copied, its tables should be also referred
          * by the ICLASS's classext for the box.
          *
          * Subclasses are only in the prime classext, so read from orig.
          */
-        VALUE subs_v = RCLASSEXT_SUBCLASSES(orig);
+        VALUE subs_v = RCLASSEXT_SUBCLASSES_LIST(orig);
         if (subs_v) {
             struct rb_subclasses *subs = (struct rb_subclasses *)subs_v;
             VALUE *entries = rb_imemo_subclasses_entries(subs_v);
@@ -479,7 +475,7 @@ push_subclass_entry_to_list(VALUE super, VALUE klass)
             );
 
     RB_VM_LOCKING() {
-        VALUE subs_v = RCLASS_SUBCLASSES(super);
+        VALUE subs_v = RCLASS_SUBCLASSES_LIST(super);
         struct rb_subclasses *subs = (struct rb_subclasses *)subs_v;
 
         if (!subs || subs->count == subs->capacity) {
@@ -535,7 +531,7 @@ rb_module_add_to_subclasses_list(VALUE module, VALUE iclass)
 void
 rb_class_foreach_subclass(VALUE klass, void (*f)(VALUE, VALUE), VALUE arg)
 {
-    VALUE subs_v = RCLASS_SUBCLASSES(klass);
+    VALUE subs_v = RCLASS_SUBCLASSES_LIST(klass);
     if (!subs_v) return;
 
     struct rb_subclasses *subs = (struct rb_subclasses *)subs_v;
@@ -567,7 +563,7 @@ class_switch_superclass(VALUE super, VALUE klass)
  * @note this function is not Class#allocate.
  */
 static VALUE
-class_alloc0(enum ruby_value_type type, VALUE klass, bool boxable)
+class_alloc0(enum ruby_value_type type, VALUE klass, bool boxable, bool struct_inline_field)
 {
     const rb_box_t *box = rb_current_box();
 
@@ -579,6 +575,7 @@ class_alloc0(enum ruby_value_type type, VALUE klass, bool boxable)
     if (boxable) {
         alloc_size = sizeof(struct RClass_boxable);
     }
+    if (struct_inline_field) alloc_size += sizeof(VALUE);
 
     RUBY_ASSERT(type == T_CLASS || type == T_ICLASS || type == T_MODULE);
 
@@ -599,6 +596,12 @@ class_alloc0(enum ruby_value_type type, VALUE klass, bool boxable)
 
     memset(RCLASS_EXT_PRIME(obj), 0, sizeof(rb_classext_t));
 
+    // The creating Ractor owns the new class/module; an iclass has no owner.
+    // Singleton classes of classes/modules override this below.
+    if (type != T_ICLASS && UNLIKELY(!rb_ractor_main_p())) {
+        RCLASS_SET_OWNER_RACTOR_ID((VALUE)obj, rb_ractor_id(GET_RACTOR()));
+    }
+
     /* ZALLOC
       RCLASS_CONST_TBL(obj) = 0;
       RCLASS_M_TBL(obj) = 0;
@@ -609,6 +612,9 @@ class_alloc0(enum ruby_value_type type, VALUE klass, bool boxable)
     if (boxable) {
         ((struct RClass_boxable *)obj)->box_classext_tbl = NULL;
     }
+
+    RCLASS_EXT_PRIME(obj)->has_struct_inline_field = struct_inline_field;
+    if (struct_inline_field) *RCLASS_STRUCT_INLINE_FIELD_PTR((VALUE)obj) = Qnil;
 
     RCLASS_PRIME_BOX((VALUE)obj) = box;
     // Classes/Modules defined in user boxes are
@@ -625,7 +631,35 @@ static VALUE
 class_alloc(enum ruby_value_type type, VALUE klass)
 {
     bool boxable = rb_box_available() && BOX_MASTER_P(rb_current_box());
-    return class_alloc0(type, klass, boxable);
+    return class_alloc0(type, klass, boxable, false);
+}
+
+bool
+rb_class_owned_by_ractor_p(rb_serial_t owner_id)
+{
+    return owner_id == rb_ractor_id(GET_RACTOR());
+}
+
+/* A singleton class has no class path of its own, so name it by the object it
+ * belongs to, as rb_class_modify_check does for a frozen one.  No dispatch: the
+ * object belongs to another Ractor. */
+static VALUE
+class_owner_name(VALUE klass)
+{
+    if (!RCLASS_SINGLETON_P(klass)) return rb_class_path(klass);
+
+    VALUE obj = RCLASS_ATTACHED_OBJECT(klass);
+    return (RB_TYPE_P(obj, T_CLASS) || RB_TYPE_P(obj, T_MODULE)) ? rb_class_path(obj) : rb_any_to_s(obj);
+}
+
+void
+rb_class_owner_check(VALUE klass)
+{
+    if (UNLIKELY(!rb_class_owned_p(klass))) {
+        rb_raise(rb_eRactorIsolationError,
+                 "can not modify %"PRIsVALUE" because it is created by another Ractor",
+                 class_owner_name(klass));
+    }
 }
 
 static VALUE
@@ -638,9 +672,12 @@ class_associate_super(VALUE klass, VALUE super, bool init)
         if (RB_TYPE_P(klass, T_CLASS) && RB_TYPE_P(super, T_CLASS)) {
             if (RCLASS_SINGLETON_P(klass)) {
                 // Instead of adding singleton classes to the subclass list,
-                // just set a flag so that method cache invalidation takes the
-                // tree path.
-                FL_SET_RAW(super, RCLASS_HAS_SUBCLASSES);
+                // just make subclasses non-zero so that method cache
+                // invalidation takes the tree path. If a list is already
+                // there (or is being added under the VM lock) leave it be.
+                if (!RCLASS_SUBCLASSES(super)) {
+                    RUBY_ATOMIC_VALUE_CAS(RCLASS_EXT_PRIME(super)->subclasses, 0, RCLASS_SUBCLASSES_SINGLETON_ONLY);
+                }
             }
             else {
                 class_switch_superclass(super, klass);
@@ -677,9 +714,9 @@ class_clear_method_table(VALUE c)
 }
 
 static VALUE
-class_boot_boxable(VALUE super, bool boxable)
+class_boot_boxable(VALUE super, bool boxable, bool struct_inline_field)
 {
-    VALUE klass = class_alloc0(T_CLASS, rb_cClass, boxable);
+    VALUE klass = class_alloc0(T_CLASS, rb_cClass, boxable, struct_inline_field);
 
     // initialize method table prior to class_associate_super()
     // because class_associate_super() may cause GC and promote klass
@@ -688,7 +725,6 @@ class_boot_boxable(VALUE super, bool boxable)
     class_associate_super(klass, super, true);
     if (super && !UNDEF_P(super)) {
         RCLASS_SET_ALLOCATOR(klass, RCLASS_ALLOCATOR(super));
-        rb_class_set_initialized(klass);
     }
 
     return (VALUE)klass;
@@ -706,7 +742,7 @@ class_boot_boxable(VALUE super, bool boxable)
 VALUE
 rb_class_boot(VALUE super)
 {
-    return class_boot_boxable(super, false);
+    return class_boot_boxable(super, false, false);
 }
 
 static VALUE *
@@ -758,12 +794,17 @@ rb_class_update_superclasses(VALUE klass)
     }
 
     super_depth = RCLASS_SUPERCLASS_DEPTH(super);
-    if (RCLASS_SUPERCLASSES_WITH_SELF_P(super)) {
-        superclasses = RCLASS_SUPERCLASSES(super);
-    }
-    else {
-        superclasses = class_superclasses_including_self(super);
-        RCLASS_WRITE_SUPERCLASSES(super, super_depth, superclasses, true);
+    // Other Ractors may be subclassing super at the same time
+    RB_VM_LOCKING() {
+        if (RCLASS_SUPERCLASSES_WITH_SELF_P(super)) {
+            superclasses = RCLASS_SUPERCLASSES(super);
+        }
+        else {
+            superclasses = class_superclasses_including_self(super);
+            rb_classext_t *ext = RCLASS_EXT_PRIME(super);
+            RCLASSEXT_SUPERCLASSES_WITH_SELF(ext) = true;
+            rbimpl_atomic_ptr_store((volatile void **)&RCLASSEXT_SUPERCLASSES(ext), superclasses, RBIMPL_ATOMIC_RELEASE);
+        }
     }
 
     size_t depth = super_depth == RCLASS_MAX_SUPERCLASS_DEPTH ? super_depth : super_depth + 1;
@@ -785,12 +826,23 @@ rb_check_inheritable(VALUE super)
     }
 }
 
-VALUE
-rb_class_new(VALUE super)
+static void
+class_copy_struct_inline_field(VALUE klass, VALUE from)
+{
+    if (RCLASS_HAS_STRUCT_INLINE_FIELD(from)) {
+        RCLASS_SET_STRUCT_INLINE_FIELD(klass, RCLASS_STRUCT_INLINE_FIELD(from));
+    }
+}
+
+// The new class has an inline field if +struct_inline_field+ asks for one or +super+
+// has one, whose value it starts with.
+static VALUE
+class_new(VALUE super, bool struct_inline_field)
 {
     Check_Type(super, T_CLASS);
     rb_check_inheritable(super);
-    VALUE klass = rb_class_boot(super);
+    VALUE klass = class_boot_boxable(super, false, struct_inline_field || RCLASS_HAS_STRUCT_INLINE_FIELD(super));
+    class_copy_struct_inline_field(klass, super);
 
     RCLASS_SET_MAX_IV_COUNT(klass, RCLASS_MAX_IV_COUNT(super));
     RUBY_ASSERT(getenv("RUBY_BOX") || RCLASS_PRIME_CLASSEXT_WRITABLE_P(klass));
@@ -799,9 +851,25 @@ rb_class_new(VALUE super)
 }
 
 VALUE
-rb_class_s_alloc(VALUE klass)
+rb_class_new(VALUE super)
 {
-    return rb_class_boot(0);
+    return class_new(super, false);
+}
+
+VALUE
+rb_class_new_with_struct_inline_field(VALUE super)
+{
+    return class_new(super, true);
+}
+
+// A class that is not set up yet, with the inline field of +from+ if it has one:
+// the class to copy, or the superclass to be.
+VALUE
+rb_class_alloc_with_struct_inline_field_of(VALUE from)
+{
+    VALUE klass = class_boot_boxable(0, false, RCLASS_HAS_STRUCT_INLINE_FIELD(from));
+    class_copy_struct_inline_field(klass, from);
+    return klass;
 }
 
 static void
@@ -833,7 +901,7 @@ clone_const(ID key, const rb_const_entry_t *ce, struct clone_const_arg *arg)
     rb_const_entry_t *nce = ALLOC(rb_const_entry_t);
     MEMCPY(nce, ce, rb_const_entry_t, 1);
     RB_OBJ_WRITTEN(arg->klass, Qundef, ce->value);
-    RB_OBJ_WRITTEN(arg->klass, Qundef, ce->file);
+    RB_OBJ_WRITTEN(arg->klass, Qundef, ce->u.file);
 
     rb_id_table_insert(arg->tbl, key, (VALUE)nce);
     return ID_TABLE_CONTINUE;
@@ -850,9 +918,6 @@ class_init_copy_check(VALUE clone, VALUE orig)
 {
     if (orig == rb_cBasicObject) {
         rb_raise(rb_eTypeError, "can't copy the root class");
-    }
-    if (RCLASS_INITIALIZED_P(clone)) {
-        rb_raise(rb_eTypeError, "already initialized class");
     }
     if (RCLASS_SINGLETON_P(orig)) {
         rb_raise(rb_eTypeError, "can't copy singleton class");
@@ -914,9 +979,11 @@ copy_tables(VALUE clone, VALUE orig)
         struct clone_const_arg arg;
         struct rb_id_table *const_tbl;
         struct rb_id_table *orig_tbl = RCLASS_CONST_TBL(orig);
-        arg.tbl = const_tbl = rb_id_table_create(rb_id_table_size(orig_tbl));
         arg.klass = clone;
-        rb_id_table_foreach(orig_tbl, clone_const_i, &arg);
+        RB_VM_LOCKING() { // orig's owner may be removing constants (rb_const_remove)
+            arg.tbl = const_tbl = rb_id_table_create(rb_id_table_size(orig_tbl));
+            rb_id_table_foreach(orig_tbl, clone_const_i, &arg);
+        }
         RCLASS_WRITE_CONST_TBL(clone, const_tbl, false);
         rb_gc_writebarrier_remember(clone);
     }
@@ -924,20 +991,81 @@ copy_tables(VALUE clone, VALUE orig)
 
 static bool ensure_origin(VALUE klass);
 
-void
-rb_class_set_initialized(VALUE klass)
+// the copy would carry the owner's field values, which only the owner may read
+static void
+init_copy_owner_check(VALUE orig)
 {
-    RUBY_ASSERT(RB_TYPE_P(klass, T_CLASS) || RB_TYPE_P(klass, T_MODULE));
-    FL_SET_RAW(klass, RCLASS_IS_INITIALIZED);
-    /* no more re-initialization */
+    VALUE meta = METACLASS_OF(orig);
+    if (!rb_class_owned_p(orig) || (RCLASS_SINGLETON_P(meta) && !rb_class_owned_p(meta))) {
+        rb_raise(rb_eRactorIsolationError, "can not copy a class/module created by another Ractor");
+    }
 }
 
-void
-rb_module_check_initializable(VALUE mod)
+// Give `clone` its own origin and its own copies of the iclasses between
+// `orig` and the origin of `orig`. For when `orig` has prepended modules.
+static void
+class_copy_prepended_chain(VALUE clone, VALUE orig)
 {
-    if (RCLASS_INITIALIZED_P(mod)) {
-        rb_raise(rb_eTypeError, "already initialized module");
+    VALUE p = RCLASS_SUPER(orig);
+    VALUE orig_origin = RCLASS_ORIGIN(orig);
+    VALUE prev_clone_p = clone;
+    VALUE origin_stack = rb_ary_hidden_new(2);
+    VALUE origin[2];
+    VALUE clone_p = 0;
+    rb_len_t origin_len;
+    int add_subclass;
+    VALUE clone_origin;
+
+    ensure_origin(clone);
+    clone_origin = RCLASS_ORIGIN(clone);
+
+    while (p && p != orig_origin) {
+        if (BUILTIN_TYPE(p) != T_ICLASS) {
+            rb_bug("non iclass between module/class and origin");
+        }
+        clone_p = class_alloc(T_ICLASS, METACLASS_OF(p));
+        RCLASS_SET_M_TBL(clone_p, RCLASS_M_TBL(p));
+        rb_class_set_super(prev_clone_p, clone_p);
+        prev_clone_p = clone_p;
+        RCLASS_SET_CONST_TBL(clone_p, RCLASS_CONST_TBL(p), false);
+        RCLASS_SET_INCLUDER(clone_p, clone);
+        add_subclass = TRUE;
+        if (p != RCLASS_ORIGIN(p)) {
+            origin[0] = clone_p;
+            origin[1] = RCLASS_ORIGIN(p);
+            rb_ary_cat(origin_stack, origin, 2);
+        }
+        else if ((origin_len = RARRAY_LEN(origin_stack)) > 1 &&
+                 RARRAY_AREF(origin_stack, origin_len - 1) == p) {
+            RCLASS_WRITE_ORIGIN(RARRAY_AREF(origin_stack, (origin_len -= 2)), clone_p);
+            RICLASS_WRITE_ORIGIN_SHARED_MTBL(clone_p);
+            rb_ary_resize(origin_stack, origin_len);
+            add_subclass = FALSE;
+        }
+        if (add_subclass) {
+            rb_module_add_to_subclasses_list(METACLASS_OF(p), clone_p);
+        }
+        p = RCLASS_SUPER(p);
     }
+
+    if (p == orig_origin) {
+        if (clone_p) {
+            rb_class_set_super(clone_p, clone_origin);
+            rb_class_set_super(clone_origin, RCLASS_SUPER(orig_origin));
+        }
+        copy_tables(clone_origin, orig_origin);
+        if (RCLASS_M_TBL(orig_origin)) {
+            struct clone_method_arg arg;
+            arg.new_klass = clone;
+            class_initialize_method_table(clone_origin);
+            rb_id_table_foreach(RCLASS_M_TBL(orig_origin), clone_method_i, &arg);
+        }
+    }
+    else {
+        rb_bug("no origin for class that has origin");
+    }
+
+    rb_class_update_superclasses(clone);
 }
 
 /* :nodoc: */
@@ -947,22 +1075,15 @@ rb_mod_init_copy(VALUE clone, VALUE orig)
     /* Only class or module is valid here, but other classes may enter here and
      * only hit an exception on the OBJ_INIT_COPY checks
      */
-    switch (BUILTIN_TYPE(clone)) {
-      case T_CLASS:
+    if (RB_TYPE_P(clone, T_CLASS)) {
         class_init_copy_check(clone, orig);
-        break;
-      case T_MODULE:
-        rb_module_check_initializable(clone);
-        break;
-      default:
-        break;
     }
     if (!OBJ_INIT_COPY(clone, orig)) return clone;
 
     RUBY_ASSERT(RB_TYPE_P(orig, T_CLASS) || RB_TYPE_P(orig, T_MODULE));
     RUBY_ASSERT(BUILTIN_TYPE(clone) == BUILTIN_TYPE(orig));
 
-    rb_class_set_initialized(clone);
+    init_copy_owner_check(orig);
 
     if (!RCLASS_SINGLETON_P(CLASS_OF(clone))) {
         RBASIC_SET_CLASS(clone, rb_singleton_class_clone(orig));
@@ -970,6 +1091,11 @@ rb_mod_init_copy(VALUE clone, VALUE orig)
     }
     if (BUILTIN_TYPE(clone) == T_CLASS) {
         RCLASS_SET_ALLOCATOR(clone, RCLASS_ALLOCATOR(orig));
+        if (RCLASS_HAS_STRUCT_INLINE_FIELD(orig) && !RCLASS_HAS_STRUCT_INLINE_FIELD(clone)) {
+            // Not allocated by Class#dup or Class#clone, and it cannot be grown now.
+            rb_raise(rb_eTypeError, "can't copy %"PRIsVALUE" into an allocated class", orig);
+        }
+        class_copy_struct_inline_field(clone, orig);
     }
     copy_tables(clone, orig);
     if (RCLASS_M_TBL(orig)) {
@@ -983,68 +1109,14 @@ rb_mod_init_copy(VALUE clone, VALUE orig)
         rb_class_set_super(clone, RCLASS_SUPER(orig));
     }
     else {
-        VALUE p = RCLASS_SUPER(orig);
-        VALUE orig_origin = RCLASS_ORIGIN(orig);
-        VALUE prev_clone_p = clone;
-        VALUE origin_stack = rb_ary_hidden_new(2);
-        VALUE origin[2];
-        VALUE clone_p = 0;
-        long origin_len;
-        int add_subclass;
-        VALUE clone_origin;
+        class_copy_prepended_chain(clone, orig);
+    }
 
-        ensure_origin(clone);
-        clone_origin = RCLASS_ORIGIN(clone);
-
-        while (p && p != orig_origin) {
-            if (BUILTIN_TYPE(p) != T_ICLASS) {
-                rb_bug("non iclass between module/class and origin");
-            }
-            clone_p = class_alloc(T_ICLASS, METACLASS_OF(p));
-            RCLASS_SET_M_TBL(clone_p, RCLASS_M_TBL(p));
-            rb_class_set_super(prev_clone_p, clone_p);
-            prev_clone_p = clone_p;
-            RCLASS_SET_CONST_TBL(clone_p, RCLASS_CONST_TBL(p), false);
-            if (RB_TYPE_P(clone, T_CLASS)) {
-                RCLASS_SET_INCLUDER(clone_p, clone);
-            }
-            add_subclass = TRUE;
-            if (p != RCLASS_ORIGIN(p)) {
-                origin[0] = clone_p;
-                origin[1] = RCLASS_ORIGIN(p);
-                rb_ary_cat(origin_stack, origin, 2);
-            }
-            else if ((origin_len = RARRAY_LEN(origin_stack)) > 1 &&
-                     RARRAY_AREF(origin_stack, origin_len - 1) == p) {
-                RCLASS_WRITE_ORIGIN(RARRAY_AREF(origin_stack, (origin_len -= 2)), clone_p);
-                RICLASS_WRITE_ORIGIN_SHARED_MTBL(clone_p);
-                rb_ary_resize(origin_stack, origin_len);
-                add_subclass = FALSE;
-            }
-            if (add_subclass) {
-                rb_module_add_to_subclasses_list(METACLASS_OF(p), clone_p);
-            }
-            p = RCLASS_SUPER(p);
+    if (RB_TYPE_P(clone, T_CLASS)) {
+        VALUE super = RCLASS_SUPER(clone);
+        if (super && RB_TYPE_P(super, T_ICLASS)) {
+            class_switch_superclass(rb_class_superclass(clone), clone);
         }
-
-        if (p == orig_origin) {
-            if (clone_p) {
-                rb_class_set_super(clone_p, clone_origin);
-                rb_class_set_super(clone_origin, RCLASS_SUPER(orig_origin));
-            }
-            copy_tables(clone_origin, orig_origin);
-            if (RCLASS_M_TBL(orig_origin)) {
-                struct clone_method_arg arg;
-                arg.new_klass = clone;
-                class_initialize_method_table(clone_origin);
-                rb_id_table_foreach(RCLASS_M_TBL(orig_origin), clone_method_i, &arg);
-            }
-        }
-        else {
-            rb_bug("no origin for class that has origin");
-        }
-
-        rb_class_update_superclasses(clone);
     }
 
     return clone;
@@ -1091,14 +1163,18 @@ rb_singleton_class_clone_and_attach(VALUE obj, VALUE attach)
         // initialize method table before any GC chance
         class_initialize_method_table(clone);
 
-        rb_class_set_super(clone, RCLASS_SUPER(klass));
+        // With prepended modules, the chain up to the origin is copied below.
+        // Sharing it would have the clone run the methods of `klass`.
+        rb_class_set_super(clone, RCLASS_SUPER(RCLASS_ORIGIN(klass)));
         rb_fields_tbl_copy(clone, klass);
         if (RCLASS_CONST_TBL(klass)) {
             struct clone_const_arg arg;
             struct rb_id_table *table;
-            arg.tbl = table = rb_id_table_create(rb_id_table_size(RCLASS_CONST_TBL(klass)));
             arg.klass = clone;
-            rb_id_table_foreach(RCLASS_CONST_TBL(klass), clone_const_i, &arg);
+            RB_VM_LOCKING() { // see copy_tables
+                arg.tbl = table = rb_id_table_create(rb_id_table_size(RCLASS_CONST_TBL(klass)));
+                rb_id_table_foreach(RCLASS_CONST_TBL(klass), clone_const_i, &arg);
+            }
             RCLASS_SET_CONST_TBL(clone, table, false);
         }
         if (!UNDEF_P(attach)) {
@@ -1108,6 +1184,9 @@ rb_singleton_class_clone_and_attach(VALUE obj, VALUE attach)
             struct clone_method_arg arg;
             arg.new_klass = clone;
             rb_id_table_foreach(RCLASS_M_TBL(klass), clone_method_i, &arg);
+        }
+        if (RCLASS_ORIGIN(klass) != klass) {
+            class_copy_prepended_chain(clone, klass);
         }
         if (klass_of_clone_is_new) {
             rb_singleton_class_attached(METACLASS_OF(clone), clone);
@@ -1179,9 +1258,11 @@ static inline VALUE
 make_metaclass(VALUE klass)
 {
     VALUE super;
-    VALUE metaclass = class_boot_boxable(Qundef, FL_TEST_RAW(klass, RCLASS_BOXABLE));
+    VALUE metaclass = class_boot_boxable(Qundef, FL_TEST_RAW(klass, RCLASS_BOXABLE), false);
 
     FL_SET(metaclass, FL_SINGLETON);
+    // owned by the attached class's owner, not by whoever triggered the lazy creation
+    RCLASS_SET_OWNER_RACTOR_ID(metaclass, RCLASS_OWNER_RACTOR_ID(klass));
     rb_singleton_class_attached(metaclass, klass);
 
     if (META_CLASS_OF_CLASS_CLASS_P(klass)) {
@@ -1197,12 +1278,59 @@ make_metaclass(VALUE klass)
     super = RCLASS_SUPER(klass);
     while (RB_TYPE_P(super, T_ICLASS)) super = RCLASS_SUPER(super);
     class_associate_super(metaclass, super ? ENSURE_EIGENCLASS(super) : rb_cClass, true);
-    rb_class_set_initialized(klass);
 
     // Full class ancestry may not have been filled until we reach here.
     rb_class_update_superclasses(METACLASS_OF(metaclass));
 
     return metaclass;
+}
+
+/**
+ * Creates a singleton class for `obj` without attaching it. The new class
+ * records `obj` as its attached object, but `obj`'s class stays the same until
+ * attach_singleton_class(), so nothing can reach the new class through `obj`.
+ * @pre `obj` must not be an immediate nor a special const.
+ * @pre `obj` must not be a Class object.
+ * @pre `obj` has no singleton class.
+ */
+static inline VALUE
+make_singleton_class_unattached(VALUE obj)
+{
+    VALUE orig_class = METACLASS_OF(obj);
+    VALUE klass = class_alloc0(T_CLASS, rb_cClass, FL_TEST_RAW(orig_class, RCLASS_BOXABLE), false);
+    FL_SET(klass, FL_SINGLETON);
+    if (RB_TYPE_P(obj, T_MODULE)) {
+        // as in make_metaclass: the module's owner, not the lazy creator
+        RCLASS_SET_OWNER_RACTOR_ID(klass, RCLASS_OWNER_RACTOR_ID(obj));
+    }
+    else if (rb_ractor_shareable_p(obj)) {
+        // A shareable object is no single Ractor's, so its singleton class stays the
+        // main Ractor's rather than being claimed by whoever materialized it.
+        RCLASS_SET_OWNER_RACTOR_ID(klass, 0);
+    }
+    class_initialize_method_table(klass);
+    class_associate_super(klass, orig_class, true);
+    rb_singleton_class_attached(klass, obj);
+    SET_METACLASS_OF(klass, METACLASS_OF(rb_class_real(orig_class)));
+    return klass;
+}
+
+// Set obj's class to klass, a singleton class from make_singleton_class_unattached().
+static inline void
+attach_singleton_class(VALUE obj, VALUE klass)
+{
+    VALUE orig_class = METACLASS_OF(obj);
+    RUBY_ASSERT(RCLASS_SINGLETON_P(klass) && RCLASS_ATTACHED_OBJECT(klass) == obj);
+    // Nothing gave obj a singleton class in the meantime, e.g. through Ruby
+    // code or an interrupt check. Attaching klass would discard it.
+    RUBY_ASSERT(NIL_P(rb_singleton_class_get(obj)));
+
+    RBASIC_SET_CLASS(obj, klass);
+
+    if (RCLASS_JIT_SINGLETON_CLASS_TRACKED_P(orig_class)) {
+        rb_yjit_invalidate_no_singleton_class(orig_class);
+        rb_zjit_invalidate_no_singleton_class(orig_class);
+    }
 }
 
 /**
@@ -1214,21 +1342,8 @@ make_metaclass(VALUE klass)
 static inline VALUE
 make_singleton_class(VALUE obj)
 {
-    VALUE orig_class = METACLASS_OF(obj);
-    VALUE klass = class_alloc0(T_CLASS, rb_cClass, FL_TEST_RAW(orig_class, RCLASS_BOXABLE));
-    FL_SET(klass, FL_SINGLETON);
-    class_initialize_method_table(klass);
-    class_associate_super(klass, orig_class, true);
-    if (orig_class && !UNDEF_P(orig_class)) {
-        rb_class_set_initialized(klass);
-    }
-
-    RBASIC_SET_CLASS(obj, klass);
-    rb_singleton_class_attached(klass, obj);
-    rb_yjit_invalidate_no_singleton_class(orig_class);
-    rb_zjit_invalidate_no_singleton_class(orig_class);
-
-    SET_METACLASS_OF(klass, METACLASS_OF(rb_class_real(orig_class)));
+    VALUE klass = make_singleton_class_unattached(obj);
+    attach_singleton_class(obj, klass);
     return klass;
 }
 
@@ -1399,40 +1514,21 @@ rb_class_inherited(VALUE super, VALUE klass)
     ID inherited;
     if (!super) super = rb_cObject;
     CONST_ID(inherited, "inherited");
-    return rb_funcall(super, inherited, 1, klass);
+    return rb_funcallv_uncached(super, inherited, 1, &klass);
 }
 
+#ifdef rb_define_class
+#undef rb_define_class
+#endif
 VALUE
 rb_define_class(const char *name, VALUE super)
 {
-    VALUE klass;
-    ID id = rb_intern(name);
-
-    if (rb_const_defined(rb_cObject, id)) {
-        klass = rb_const_get(rb_cObject, id);
-        if (!RB_TYPE_P(klass, T_CLASS)) {
-            rb_raise(rb_eTypeError, "%s is not a class (%"PRIsVALUE")",
-                     name, rb_obj_class(klass));
-        }
-        if (rb_class_real(RCLASS_SUPER(klass)) != super) {
-            rb_raise(rb_eTypeError, "superclass mismatch for class %s", name);
-        }
-
-        /* Class may have been defined in Ruby and not pin-rooted */
-        rb_vm_register_global_object(klass);
-        return klass;
-    }
-    if (!super) {
-        rb_raise(rb_eArgError, "no super class for '%s'", name);
-    }
-    klass = rb_define_class_id(id, super);
-    rb_vm_register_global_object(klass);
-    rb_const_set(rb_cObject, id, klass);
-    rb_class_inherited(super, klass);
-
-    return klass;
+    return rb_define_class_under(rb_cObject, name, super);
 }
 
+#ifdef rb_define_class_under
+#undef rb_define_class_under
+#endif
 VALUE
 rb_define_class_under(VALUE outer, const char *name, VALUE super)
 {
@@ -1447,22 +1543,38 @@ rb_define_class_id_under_no_pin(VALUE outer, ID id, VALUE super)
     if (rb_const_defined_at(outer, id)) {
         klass = rb_const_get_at(outer, id);
         if (!RB_TYPE_P(klass, T_CLASS)) {
-            rb_raise(rb_eTypeError, "%"PRIsVALUE"::%"PRIsVALUE" is not a class"
-                     " (%"PRIsVALUE")",
-                     outer, rb_id2str(id), rb_obj_class(klass));
+            if (outer == rb_cObject) {
+                rb_raise(rb_eTypeError, "%s is not a class (%"PRIsVALUE")",
+                         rb_id2name(id), rb_obj_class(klass));
+            }
+            else {
+                rb_raise(rb_eTypeError, "%"PRIsVALUE"::%"PRIsVALUE" is not a class"
+                         " (%"PRIsVALUE")",
+                         outer, rb_id2str(id), rb_obj_class(klass));
+            }
         }
         if (rb_class_real(RCLASS_SUPER(klass)) != super) {
-            rb_raise(rb_eTypeError, "superclass mismatch for class "
-                     "%"PRIsVALUE"::%"PRIsVALUE""
-                     " (%"PRIsVALUE" is given but was %"PRIsVALUE")",
-                     outer, rb_id2str(id), RCLASS_SUPER(klass), super);
+            if (outer == rb_cObject) {
+                rb_raise(rb_eTypeError, "superclass mismatch for class %s", rb_id2name(id));
+            }
+            else {
+                rb_raise(rb_eTypeError, "superclass mismatch for class "
+                         "%"PRIsVALUE"::%"PRIsVALUE""
+                         " (%"PRIsVALUE" is given but was %"PRIsVALUE")",
+                         outer, rb_id2str(id), RCLASS_SUPER(klass), super);
+            }
         }
 
         return klass;
     }
     if (!super) {
-        rb_raise(rb_eArgError, "no super class for '%"PRIsVALUE"::%"PRIsVALUE"'",
+        if (outer == rb_cObject) {
+            rb_raise(rb_eArgError, "no super class for '%"PRIsVALUE"'", rb_id2str(id));
+        }
+        else {
+            rb_raise(rb_eArgError, "no super class for '%"PRIsVALUE"::%"PRIsVALUE"'",
                  rb_class_path(outer), rb_id2str(id));
+        }
     }
     klass = rb_define_class_id(id, super);
     rb_set_class_path_string(klass, outer, rb_id2str(id));
@@ -1515,29 +1627,18 @@ rb_define_module_id(ID id)
     return rb_module_new();
 }
 
+#ifdef rb_define_module
+#undef rb_define_module
+#endif
 VALUE
 rb_define_module(const char *name)
 {
-    VALUE module;
-    ID id = rb_intern(name);
-
-    if (rb_const_defined(rb_cObject, id)) {
-        module = rb_const_get(rb_cObject, id);
-        if (!RB_TYPE_P(module, T_MODULE)) {
-            rb_raise(rb_eTypeError, "%s is not a module (%"PRIsVALUE")",
-                     name, rb_obj_class(module));
-        }
-        /* Module may have been defined in Ruby and not pin-rooted */
-        rb_vm_register_global_object(module);
-        return module;
-    }
-    module = rb_module_new();
-    rb_vm_register_global_object(module);
-    rb_const_set(rb_cObject, id, module);
-
-    return module;
+    return rb_define_module_id_under(rb_cObject, rb_intern(name));
 }
 
+#ifdef rb_define_module_under
+#undef rb_define_module_under
+#endif
 VALUE
 rb_define_module_under(VALUE outer, const char *name)
 {
@@ -1552,9 +1653,15 @@ rb_define_module_id_under(VALUE outer, ID id)
     if (rb_const_defined_at(outer, id)) {
         module = rb_const_get_at(outer, id);
         if (!RB_TYPE_P(module, T_MODULE)) {
-            rb_raise(rb_eTypeError, "%"PRIsVALUE"::%"PRIsVALUE" is not a module"
-                     " (%"PRIsVALUE")",
-                     outer, rb_id2str(id), rb_obj_class(module));
+            if (outer == rb_cObject) {
+                rb_raise(rb_eTypeError, "%s is not a module (%"PRIsVALUE")",
+                         rb_id2name(id), rb_obj_class(module));
+            }
+            else {
+                rb_raise(rb_eTypeError, "%"PRIsVALUE"::%"PRIsVALUE" is not a module"
+                         " (%"PRIsVALUE")",
+                         outer, rb_id2str(id), rb_obj_class(module));
+            }
         }
         /* Module may have been defined in Ruby and not pin-rooted */
         rb_vm_register_global_object(module);
@@ -1588,8 +1695,6 @@ rb_include_class_new(VALUE module, VALUE super)
         RCLASS_SET_CONST_TBL(klass, RCLASS_WRITABLE_CONST_TBL(module), true);
     }
 
-    RCLASS_SET_CVC_TBL(klass, RCLASS_WRITABLE_CVC_TBL(module));
-
     class_associate_super(klass, super, true);
     RBASIC_SET_CLASS(klass, module);
 
@@ -1597,31 +1702,31 @@ rb_include_class_new(VALUE module, VALUE super)
 }
 
 static int include_modules_at(const VALUE klass, VALUE c, VALUE module, int search_super);
+static int do_include_modules_at(const VALUE klass, VALUE c, VALUE module, int search_super, bool check_cyclic, bool extend_fastpath);
 
 static void
 ensure_includable(VALUE klass, VALUE module)
 {
     rb_class_modify_check(klass);
     Check_Type(module, T_MODULE);
-    rb_class_set_initialized(module);
     if (!NIL_P(rb_refinement_module_get_refined_class(module))) {
         rb_raise(rb_eArgError, "refinement module is not allowed");
     }
 }
 
-void
-rb_include_module(VALUE klass, VALUE module)
+static void
+include_module(VALUE klass, VALUE module, bool extend_fastpath)
 {
     int changed = 0;
 
     ensure_includable(klass, module);
 
-    changed = include_modules_at(klass, RCLASS_ORIGIN(klass), module, TRUE);
+    changed = do_include_modules_at(klass, RCLASS_ORIGIN(klass), module, /*search_super=*/TRUE, /*check_cyclic=*/true, extend_fastpath);
     if (changed < 0)
         rb_raise(rb_eArgError, "cyclic include detected");
 
     if (RB_TYPE_P(klass, T_MODULE)) {
-        VALUE subs_v = RCLASS_SUBCLASSES(klass);
+        VALUE subs_v = RCLASS_SUBCLASSES_LIST(klass);
         if (subs_v) {
             struct rb_subclasses *subs = (struct rb_subclasses *)subs_v;
             VALUE *entries = rb_imemo_subclasses_entries(subs_v);
@@ -1651,6 +1756,12 @@ rb_include_module(VALUE klass, VALUE module)
             }
         }
     }
+}
+
+void
+rb_include_module(VALUE klass, VALUE module)
+{
+    include_module(klass, module, /*extend_fastpath=*/false);
 }
 
 static enum rb_id_table_iterator_result
@@ -1692,11 +1803,11 @@ clear_constant_cache_i(ID id, VALUE value, void *data)
 }
 
 static int
-do_include_modules_at(const VALUE klass, VALUE c, VALUE module, int search_super, bool check_cyclic)
+do_include_modules_at(const VALUE klass, VALUE c, VALUE module, int search_super, bool check_cyclic, bool extend_fastpath)
 {
     VALUE p, iclass, origin_stack = 0;
     int method_changed = 0;
-    long origin_len;
+    rb_len_t origin_len;
     VALUE klass_origin = RCLASS_ORIGIN(klass);
     VALUE original_klass = klass;
 
@@ -1743,7 +1854,7 @@ do_include_modules_at(const VALUE klass, VALUE c, VALUE module, int search_super
         tbl = RCLASS_M_TBL(module);
         if (tbl && rb_id_table_size(tbl)) {
             if (search_super) { // include
-                if (super_class && !RB_TYPE_P(super_class, T_MODULE)) {
+                if (!extend_fastpath && super_class && !RB_TYPE_P(super_class, T_MODULE)) {
                     rb_id_table_foreach(tbl, clear_module_cache_i, (void *)super_class);
                 }
             }
@@ -1796,7 +1907,15 @@ do_include_modules_at(const VALUE klass, VALUE c, VALUE module, int search_super
 static int
 include_modules_at(const VALUE klass, VALUE c, VALUE module, int search_super)
 {
-    return do_include_modules_at(klass, c, module, search_super, true);
+    return do_include_modules_at(klass, c, module, search_super, /*check_cyclic=*/true, /*extend_fastpath=*/false);
+}
+
+static VALUE singleton_class_of(const VALUE obj, bool ensure_eigenclass, VALUE extend_with);
+
+void
+rb_extend_object(VALUE obj, VALUE module)
+{
+    singleton_class_of(obj, /*ensure_eigenclass=*/true, /*extend_with=*/module);
 }
 
 static enum rb_id_table_iterator_result
@@ -1846,6 +1965,10 @@ ensure_origin(VALUE klass)
 {
     VALUE origin = RCLASS_ORIGIN(klass);
     if (origin == klass) {
+        /* Create the box-local classext before reading m_tbl, so that the
+         * origin shares the m_tbl with the box-local iclasses of klass,
+         * as rb_prepend_module relies on that identity. */
+        rb_class_ensure_writable(klass);
         origin = class_alloc(T_ICLASS, klass);
         RCLASS_SET_M_TBL(origin, RCLASS_M_TBL(klass));
         rb_class_set_super(origin, RCLASS_SUPER(klass));
@@ -1875,25 +1998,33 @@ rb_prepend_module(VALUE klass, VALUE module)
         rb_raise(rb_eArgError, "cyclic prepend detected");
 
     klass_had_no_origin = ensure_origin(klass);
-    changed = do_include_modules_at(klass, klass, module, FALSE, false);
+    changed = do_include_modules_at(klass, klass, module, /*search_super=*/FALSE, /*check_cyclic=*/false, /*extend_fastpath=*/false);
     RUBY_ASSERT(changed >= 0); // already checked for cyclic prepend above
     if (changed) {
         rb_vm_check_redefinition_by_prepend(klass);
     }
     if (RB_TYPE_P(klass, T_MODULE)) {
-        VALUE subs_v = RCLASS_SUBCLASSES(klass);
+        VALUE subs_v = RCLASS_SUBCLASSES_LIST(klass);
         VALUE klass_origin = RCLASS_ORIGIN(klass);
         struct rb_id_table *klass_m_tbl = RCLASS_M_TBL(klass);
         struct rb_id_table *klass_origin_m_tbl = RCLASS_M_TBL(klass_origin);
         if (subs_v) {
             struct rb_subclasses *subs = (struct rb_subclasses *)subs_v;
             VALUE *entries = rb_imemo_subclasses_entries(subs_v);
+            VALUE new_origins = 0;
             for (uint32_t i = 0; i < subs->count; i++) {
                 const VALUE subclass = entries[i];
                 if (!subclass) continue;
                 /* During lazy sweeping, the entry could be a dead object that
                  * has not yet been swept. */
                 if (!rb_objspace_garbage_object_p(subclass)) {
+                    /* An origin iclass backfilled by a previous prepend is
+                     * registered in the subclasses list only so that method
+                     * cache invalidation can reach it. The module is inserted
+                     * between the includer's iclass and that origin when the
+                     * includer's iclass is visited, so visiting the origin too
+                     * would insert the module a second time. */
+                    if (RICLASS_IS_ORIGIN_P(subclass)) continue;
                     if (klass_had_no_origin && klass_origin_m_tbl == RCLASS_M_TBL(subclass)) {
                         // backfill an origin iclass to handle refinements and future prepends
                         rb_id_table_foreach(RCLASS_M_TBL(subclass), clear_module_cache_i, (void *)subclass);
@@ -1903,10 +2034,20 @@ rb_prepend_module(VALUE klass, VALUE module)
                         RCLASS_SET_INCLUDER(origin, RCLASS_INCLUDER(subclass));
                         RCLASS_WRITE_ORIGIN(subclass, origin);
                         RICLASS_SET_ORIGIN_SHARED_MTBL(origin);
+                        if (!new_origins) new_origins = rb_ary_hidden_new(1);
+                        rb_ary_push(new_origins, origin);
                     }
                     include_modules_at(subclass, subclass, module, FALSE);
                 }
             }
+            /* Register after the loop. Registering during it would visit the
+             * new iclass and prepend module into it a second time. */
+            if (new_origins) {
+                for (rb_len_t i = 0; i < RARRAY_LEN(new_origins); i++) {
+                    rb_module_add_to_subclasses_list(klass, RARRAY_AREF(new_origins, i));
+                }
+            }
+            RB_GC_GUARD(new_origins);
         }
     }
 }
@@ -1985,20 +2126,24 @@ rb_mod_include_p(VALUE mod, VALUE mod2)
 
 /*
  *  call-seq:
- *     mod.ancestors -> array
+ *    ancestors -> array
  *
- *  Returns a list of modules included/prepended in <i>mod</i>
- *  (including <i>mod</i> itself).
+ *  Returns an array of the modules that are ancestors of +self+
+ *  and that +self+ includes or prepends, including +self+:
  *
- *     module Mod
- *       include Math
- *       include Comparable
- *       prepend Enumerable
- *     end
+ *    module MyModule
+ *      include Math
+ *      include Comparable
+ *      prepend Enumerable
+ *    end
+ *    MyModule.ancestors    # => [Enumerable, MyModule, Comparable, Math]
  *
- *     Mod.ancestors        #=> [Enumerable, Mod, Comparable, Math]
- *     Math.ancestors       #=> [Math]
- *     Enumerable.ancestors #=> [Enumerable]
+ *    class MyClass; end
+ *    MyClass.ancestors     # => [MyClass, Object, JSON::GeneratorMethods, PP::ObjectMixin, Kernel, BasicObject]
+ *
+ *    Object.ancestors      # => [Object, JSON::GeneratorMethods, PP::ObjectMixin, Kernel, BasicObject]
+ *    BasicObject.ancestors # => [BasicObject]
+ *
  */
 
 VALUE
@@ -2119,6 +2264,122 @@ rb_class_subclasses(VALUE klass)
     return class_descendants(klass, true);
 }
 
+struct descendants_traverse_data
+{
+    VALUE buffer;
+    long count;
+    long maxcount;
+    st_table *visited;
+};
+
+static void module_descendants_recursive(VALUE entry, VALUE v);
+
+static void
+module_descendants_add(VALUE klass, struct descendants_traverse_data *data)
+{
+    // skip entries beyond the estimation to keep the enumeration pass allocation-free
+    if (data->buffer && data->count >= data->maxcount) return;
+
+    if (st_insert(data->visited, (st_data_t)klass, 1)) return; // already visited
+
+    if (data->buffer) {
+        // assumes that this does not cause GC as long as the length does not exceed the capacity
+        rb_ary_push(data->buffer, klass);
+    }
+    data->count++;
+    rb_class_foreach_subclass(klass, module_descendants_recursive, (VALUE)data);
+}
+
+// an include done in another box is not in the ancestors here if the includer
+// has a classext per box, e.g. a module included into a builtin class
+static bool
+iclass_in_ancestors_p(VALUE iclass, VALUE includer)
+{
+    for (VALUE p = includer; p; p = RCLASS_SUPER(p)) {
+        if (p == iclass) return true;
+    }
+    return false;
+}
+
+static void
+module_descendants_recursive(VALUE entry, VALUE v)
+{
+    struct descendants_traverse_data *data = (struct descendants_traverse_data *)v;
+
+    if (rb_objspace_garbage_object_p(entry)) return;
+
+    if (RB_TYPE_P(entry, T_ICLASS)) {
+        // resolve the ICLASS to the including class or module;
+        // refinement ICLASSes have no includer
+        VALUE includer = RCLASS_INCLUDER(entry);
+        while (includer && RB_TYPE_P(includer, T_ICLASS)) {
+            includer = RCLASS_INCLUDER(includer);
+        }
+        if (!includer || UNDEF_P(includer)) return;
+        if (rb_objspace_garbage_object_p(includer)) return;
+        if (RCLASS_SINGLETON_P(includer)) return; // e.g. Object#extend
+        if (!iclass_in_ancestors_p(entry, includer)) return;
+        module_descendants_add(includer, data);
+    }
+    else {
+        if (RCLASS_SINGLETON_P(entry)) return;
+        module_descendants_add(entry, data);
+    }
+}
+
+/*
+ *  call-seq:
+ *     descendants -> array
+ *
+ *  Returns an array of classes and modules that have +self+ as an ancestor.
+ *  Singleton classes and refinements are not included.
+ *  The order of the returned array is not defined.
+ *
+ *     module A; end
+ *     module B; include A; end
+ *     class C; include B; end
+ *     class D < C; end
+ *
+ *     A.descendants    #=> [B, C, D]
+ *     B.descendants    #=> [C, D]
+ *     C.descendants    #=> [D]
+ *
+ *  Note that +self+ does not hold references to its descendants;
+ *  Thus even though all references to a module are dropped,
+ *  the module may be reported as a descendant, depending on garbage collection.
+ */
+
+VALUE
+rb_mod_descendants(VALUE mod)
+{
+    struct descendants_traverse_data data = { Qfalse, 0, -1, NULL };
+
+    // estimate the count of descendants
+    data.visited = st_init_numtable();
+    st_insert(data.visited, (st_data_t)mod, 1); // exclude the receiver
+    rb_class_foreach_subclass(mod, module_descendants_recursive, (VALUE)&data);
+    st_free_table(data.visited);
+
+    // the following allocation may cause GC which may change the number of descendants
+    data.buffer = rb_ary_new_capa(data.count);
+    data.maxcount = data.count;
+    data.count = 0;
+    // pre-sized so that st_insert() does not cause GC during the enumeration
+    data.visited = st_init_numtable_with_size(data.maxcount + 1);
+    st_insert(data.visited, (st_data_t)mod, 1); // exclude the receiver
+
+    size_t gc_count = rb_gc_count();
+
+    rb_class_foreach_subclass(mod, module_descendants_recursive, (VALUE)&data);
+
+    if (gc_count != rb_gc_count()) {
+        rb_bug("GC must not occur during the subclass iteration of Module#descendants");
+    }
+    st_free_table(data.visited);
+
+    return data.buffer;
+}
+
 /*
  *  call-seq:
  *     attached_object -> object
@@ -2126,6 +2387,9 @@ rb_class_subclasses(VALUE klass)
  *  Returns the object for which the receiver is the singleton class.
  *
  *  Raises an TypeError if the class is not a singleton class.
+ *
+ *  Raises a Ractor::IsolationError if the attached object is not shareable and
+ *  belongs to another Ractor.
  *
  *     class Foo; end
  *
@@ -2143,7 +2407,18 @@ rb_class_attached_object(VALUE klass)
         rb_raise(rb_eTypeError, "'%"PRIsVALUE"' is not a singleton class", klass);
     }
 
-    return RCLASS_ATTACHED_OBJECT(klass);
+    const VALUE obj = RCLASS_ATTACHED_OBJECT(klass);
+
+    /* A singleton class is shareable whatever it is attached to, so another Ractor can
+     * hold one attached to an unshareable object.  Returning it would share it. */
+    if (rb_objspace_foreign_object_p(obj) && !RB_OBJ_SHAREABLE_P(obj)) {
+        /* No klass in the message: naming a singleton class inspects the very object we
+         * must not touch from here. */
+        rb_raise(rb_eRactorIsolationError,
+                 "can not get an unshareable attached object from another Ractor");
+    }
+
+    return obj;
 }
 
 static void
@@ -2638,6 +2913,7 @@ rb_special_singleton_class(VALUE obj)
 /**
  * @internal
  * Returns the singleton class of `obj`. Creates it if necessary.
+ * If `extend_with` isn't 0, also includes that module into the singleton class.
  *
  * @note DO NOT expose the returned singleton class to
  *       outside of class.c.
@@ -2645,11 +2921,13 @@ rb_special_singleton_class(VALUE obj)
  *       consistency of the metaclass hierarchy.
  */
 static VALUE
-singleton_class_of(VALUE obj, bool ensure_eigenclass)
+singleton_class_of(const VALUE obj, bool ensure_eigenclass, VALUE extend_with)
 {
     VALUE klass;
+    bool extend_fastpath = false;
+    const int obj_type = TYPE(obj);
 
-    switch (TYPE(obj)) {
+    switch (obj_type) {
       case T_FIXNUM:
       case T_BIGNUM:
       case T_FLOAT:
@@ -2662,6 +2940,7 @@ singleton_class_of(VALUE obj, bool ensure_eigenclass)
         klass = special_singleton_class_of(obj);
         if (NIL_P(klass))
             rb_bug("unknown immediate %p", (void *)obj);
+        if (!UNDEF_P(extend_with)) rb_include_module(klass, extend_with);
         return klass;
 
       case T_STRING:
@@ -2682,10 +2961,22 @@ singleton_class_of(VALUE obj, bool ensure_eigenclass)
         klass = METACLASS_OF(obj);
         if (!(RCLASS_SINGLETON_P(klass) &&
             RCLASS_ATTACHED_OBJECT(klass) == obj)) {
-            klass = rb_make_metaclass(obj, klass);
+            // Gates for extend_fastpath; see below. Scope down to non-class
+            // objects and avoid ractor race conditions with !needs_lock.
+            if (!needs_lock && !UNDEF_P(extend_with) && obj_type != T_CLASS) {
+                klass = make_singleton_class_unattached(obj);
+                extend_fastpath = true;
+            }
+            else {
+                klass = rb_make_metaclass(obj, klass);
+            }
         }
-        RB_FL_SET_RAW(klass, RB_OBJ_FROZEN_RAW(obj));
-        if (ensure_eigenclass && RB_TYPE_P(obj, T_CLASS)) {
+        if (RB_OBJ_FROZEN_RAW(obj)) {
+            // Freeze through rb_obj_freeze_inline so the singleton class also
+            // gets a frozen shape_id, not just the FL_FREEZE flag.
+            rb_obj_freeze_inline(klass);
+        }
+        if (ensure_eigenclass && obj_type == T_CLASS) {
             /* ensures an exposed class belongs to its own eigenclass */
             (void)ENSURE_EIGENCLASS(klass);
         }
@@ -2693,10 +2984,41 @@ singleton_class_of(VALUE obj, bool ensure_eigenclass)
     if (needs_lock) {
         RB_VM_LOCK_LEAVE_LEV(&lev);
     }
+    if (extend_fastpath) {
+        // This is extend_fastpath for [Bug #22465].
+        //
+        // If we implement the include part of extend the same as a plain
+        // include, then we trigger the tree invalidation path for CMEs. It
+        // invalidates, for each overridden method in the module, the method
+        // entry found at a higher point in the ancestry tree than the included
+        // module. For `{}.extend(m)`, that's entries such as Hash#fetch. Call
+        // sites and JIT code that never see the extended object still take a
+        // cache miss or get invalidated.
+        //
+        // In case we (extend) are the ones freshly making a singleton class,
+        // it's correct to avoid any method invalidation by tweaking the order
+        // of operations. We create an unattached singleton class, do the
+        // include on the singleton class, then attach the singleton class to
+        // the object. Before attaching, the singleton class is unreachable, so
+        // no method lookup could've gone through it -- nothing to invalidate.
+        // (Sites cached on the old RBASIC_CLASS of the object will naturally
+        // miss.)
+        //
+        // If the include raises, the singleton class is dropped without ever
+        // being attached.
+        include_module(klass, extend_with, /*extend_fastpath=*/true);
+        attach_singleton_class(obj, klass);
+    }
+    else if (!UNDEF_P(extend_with)) {
+        rb_include_module(klass, extend_with);
+    }
 
     return klass;
 }
 
+#if RUBY_VERSION_SINCE(4, 2)
+RBIMPL_TODO("make rb_freeze_singleton_class internal; remove from fl_type.h")
+#endif
 void
 rb_freeze_singleton_class(VALUE attached_object)
 {
@@ -2737,7 +3059,7 @@ rb_singleton_class_get(VALUE obj)
 VALUE
 rb_singleton_class(VALUE obj)
 {
-    return singleton_class_of(obj, true);
+    return singleton_class_of(obj, /*ensure_eigenclass=*/true, /*extend_with=*/Qundef);
 }
 
 /*!
@@ -2755,7 +3077,7 @@ rb_singleton_class(VALUE obj)
 void
 rb_define_singleton_method(VALUE obj, const char *name, VALUE (*func)(ANYARGS), int argc)
 {
-    rb_define_method(singleton_class_of(obj, false), name, func, argc);
+    rb_define_method(singleton_class_of(obj, /*ensure_eigenclass=*/false, /*extend_with=*/Qundef), name, func, argc);
 }
 
 #ifdef rb_define_module_function
@@ -2792,7 +3114,7 @@ rb_define_attr(VALUE klass, const char *name, int read, int write)
 VALUE
 rb_keyword_error_new(const char *error, VALUE keys)
 {
-    long i = 0, len = RARRAY_LEN(keys);
+    rb_len_t i = 0, len = RARRAY_LEN(keys);
     VALUE error_message = rb_sprintf("%s keyword%.*s", error, len > 1, "s");
 
     if (len > 0) {

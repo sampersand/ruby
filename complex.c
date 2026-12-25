@@ -26,6 +26,7 @@
 #include "internal/object.h"
 #include "internal/rational.h"
 #include "internal/string.h"
+#include "ruby/ractor.h"
 #include "ruby_assert.h"
 
 #define ZERO INT2FIX(0)
@@ -40,7 +41,6 @@ static VALUE RFLOAT_0;
 VALUE rb_cComplex;
 
 static ID id_abs, id_arg,
-    id_denominator, id_numerator,
     id_real_p, id_i_real, id_i_imag,
     id_finite_p, id_infinite_p, id_rationalize,
     id_PI;
@@ -706,7 +706,7 @@ rb_dbl_complex_new_polar_pi(double abs, double ang)
  * Argument +arg+ is given in radians;
  * see {Polar Coordinates}[rdoc-ref:Complex@Polar+Coordinates]:
  *
- *   Complex.polar(3)        # => (3+0i)
+ *   Complex.polar(3)        # => (3+0.0i)
  *   Complex.polar(3, 2.0)   # => (-1.2484405096414273+2.727892280477045i)
  *   Complex.polar(-3, -2.0) # => (1.2484405096414273+2.727892280477045i)
  *
@@ -763,7 +763,7 @@ rb_complex_real(VALUE self)
  * {polar coordinates}[rdoc-ref:Complex@Polar+Coordinates], the returned value
  * is computed, and may be inexact:
  *
- *   Complex.polar(1, Math::PI/4).imag # => 0.7071067811865476 # Square root of 2.
+ *   Complex.polar(1, Math::PI/4).imag # => 0.7071067811865475
  *
  */
 VALUE
@@ -1368,7 +1368,7 @@ nucomp_abs2(VALUE self)
  * Returns the argument (angle) for +self+ in radians;
  * see {polar coordinates}[rdoc-ref:Complex@Polar+Coordinates]:
  *
- *   Complex.polar(3, Math::PI/2).arg  # => 1.57079632679489660
+ *   Complex.polar(3, Math::PI/2).arg  # => 1.5707963267948966
  *
  * If +self+ was created with
  * {rectangular coordinates}[rdoc-ref:Complex@Rectangular+Coordinates], the returned value
@@ -1729,7 +1729,7 @@ nucomp_marshal_load(VALUE self, VALUE a)
 {
     Check_Type(a, T_ARRAY);
     if (RARRAY_LEN(a) != 2)
-        rb_raise(rb_eArgError, "marshaled complex must have an array whose length is 2 but %ld", RARRAY_LEN(a));
+        rb_raise(rb_eArgError, "marshaled complex must have an array whose length is 2 but %"PRIdLEN, RARRAY_LEN(a));
     rb_ivar_set(self, id_i_real, RARRAY_AREF(a, 0));
     rb_ivar_set(self, id_i_imag, RARRAY_AREF(a, 1));
     return self;
@@ -2349,13 +2349,13 @@ string_to_c_strict(VALUE self, int raise)
  *   '2@'.to_c.polar  # => [2, 0.0]    # Value before '@': magnitude only.
  *    # Values before and after '@': magnitude and angle.
  *   '2@1'.to_c.polar # => [2.0, 1.0]
- *   "1.0@#{Math::PI/2}".to_c # => (0.0+1i)
- *   "1.0@#{Math::PI}".to_c   # => (-1+0.0i)
+ *   "1.0@#{Math::PI/2}".to_c # => (0.0+1.0i)
+ *   "1.0@#{Math::PI}".to_c   # => (-1.0+0.0i)
  *   # Magnitude not given: defaults to zero.
  *   '@'.to_c.polar   # => [0, 0.0]
  *   '@1'.to_c.polar  # => [0, 0.0]
  *
- *   '1.0@0'.to_c             # => (1+0.0i)
+ *   '1.0@0'.to_c             # => (1.0+0.0i)
  *
  * Note that in all cases, the suffixed character <tt>'i'</tt>
  * may instead be one of <tt>'I'</tt>, <tt>'j'</tt>, <tt>'J'</tt>,
@@ -2696,8 +2696,6 @@ Init_Complex(void)
     VALUE compat;
     id_abs = rb_intern_const("abs");
     id_arg = rb_intern_const("arg");
-    id_denominator = rb_intern_const("denominator");
-    id_numerator = rb_intern_const("numerator");
     id_real_p = rb_intern_const("real?");
     id_i_real = rb_intern_const("@real");
     id_i_imag = rb_intern_const("@image"); /* @image, not @imag */
@@ -2818,7 +2816,7 @@ Init_Complex(void)
                     f_complex_new_bang2(rb_cComplex, ZERO, ONE));
 
 #if !USE_FLONUM
-    rb_vm_register_global_object(RFLOAT_0 = DBL2NUM(0.0));
+    rb_vm_register_global_object(RFLOAT_0 = RB_OBJ_SET_SHAREABLE(DBL2NUM(0.0)));
 #endif
 
     rb_provide("complex.so");	/* for backward compatibility */

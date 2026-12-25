@@ -650,15 +650,26 @@ describe "CApiObject" do
       @o.rb_extend_object(obj, CApiObjectSpecs::Extend)
       obj.reach.should == :extended
     end
-  end
 
-  describe "OBJ_TAINT" do
-  end
+    it "raises FrozenError with a frozen object" do
+      @o.freeze
+      -> do
+        @o.rb_extend_object(@o, Module.new)
+      end.should.raise(FrozenError)
+    end
 
-  describe "OBJ_TAINTED" do
-  end
+    it "raises TypeError with false for the module" do
+      -> do
+        @o.rb_extend_object(@o, false)
+      end.should.raise(TypeError)
+    end
 
-  describe "OBJ_INFECT" do
+    it "raises FrozenError extending frozen object with false" do
+      @o.freeze
+      -> do
+        @o.rb_extend_object(@o, false)
+      end.should.raise(FrozenError)
+    end
   end
 
   describe "rb_obj_freeze" do
@@ -699,9 +710,6 @@ describe "CApiObject" do
       obj.freeze
       obj.frozen?.should == true
     end
-  end
-
-  describe "rb_obj_taint" do
   end
 
   describe "rb_check_frozen" do

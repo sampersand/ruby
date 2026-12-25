@@ -88,16 +88,16 @@ RSpec.describe "major deprecations" do
     end
   end
 
-  describe "bundle update --quiet" do
+  describe "bundle update --all --quiet" do
     it "does not print any deprecations" do
-      bundle :update, quiet: true, raise_on_error: false
+      bundle :update, all: true, quiet: true, raise_on_error: false
       expect(deprecations).to be_empty
     end
   end
 
   context "bundle check --path" do
     before do
-      install_gemfile <<-G
+      gemfile <<-G
         source "https://gem.repo1"
         gem "myrack"
       G
@@ -117,7 +117,7 @@ RSpec.describe "major deprecations" do
 
   context "bundle check --path=" do
     before do
-      install_gemfile <<-G
+      gemfile <<-G
         source "https://gem.repo1"
         gem "myrack"
       G
@@ -137,7 +137,7 @@ RSpec.describe "major deprecations" do
 
   context "bundle binstubs --path=" do
     before do
-      install_gemfile <<-G
+      gemfile <<-G
         source "https://gem.repo1"
         gem "myrack"
       G
@@ -157,7 +157,7 @@ RSpec.describe "major deprecations" do
 
   context "bundle cache --all" do
     before do
-      install_gemfile <<-G
+      gemfile <<-G
         source "https://gem.repo1"
         gem "myrack"
       G
@@ -177,7 +177,7 @@ RSpec.describe "major deprecations" do
 
   context "bundle cache --no-all" do
     before do
-      install_gemfile <<-G
+      gemfile <<-G
         source "https://gem.repo1"
         gem "myrack"
       G
@@ -197,7 +197,7 @@ RSpec.describe "major deprecations" do
 
   context "bundle cache --path" do
     before do
-      install_gemfile <<-G
+      gemfile <<-G
         source "https://gem.repo1"
         gem "myrack"
       G
@@ -217,7 +217,7 @@ RSpec.describe "major deprecations" do
 
   context "bundle cache --path=" do
     before do
-      install_gemfile <<-G
+      gemfile <<-G
         source "https://gem.repo1"
         gem "myrack"
       G
@@ -237,7 +237,7 @@ RSpec.describe "major deprecations" do
 
   context "bundle cache --frozen" do
     before do
-      install_gemfile <<-G
+      gemfile <<-G
         source "https://gem.repo1"
         gem "myrack"
       G
@@ -255,9 +255,27 @@ RSpec.describe "major deprecations" do
     end
   end
 
-  context "bundle cache --no-prune" do
+  context "bundle config no_prune" do
     before do
       install_gemfile <<-G
+        source "https://gem.repo1"
+        gem "myrack"
+      G
+
+      bundle_config "no_prune true"
+      bundle :cache
+    end
+
+    it "warns that the setting has been renamed" do
+      expect(deprecations).to include(
+        "The `no_prune` setting has been renamed to `keep_outdated_cache` and will be removed in Bundler 5. Use `keep_outdated_cache` instead."
+      )
+    end
+  end
+
+  context "bundle cache --no-prune" do
+    before do
+      gemfile <<-G
         source "https://gem.repo1"
         gem "myrack"
       G
@@ -269,7 +287,7 @@ RSpec.describe "major deprecations" do
       expect(err).to include(
         "The `--no-prune` flag has been removed because it relied on being " \
         "remembered across bundler invocations, which bundler no longer " \
-        "does. Instead please use `bundle config set no_prune true`, " \
+        "does. Instead please use `bundle config set keep_outdated_cache true`, " \
         "and stop using this flag"
       )
     end
@@ -306,7 +324,7 @@ RSpec.describe "major deprecations" do
       end
 
       it "warns", bundler: "4" do
-        expect(deprecations).to include("Using the `config` command without a subcommand [list, get, set, unset] is deprecated and will be removed in the future. Use `bundle config set waka wakapun` instead.")
+        expect(deprecations).to include("Using the `config` command without a subcommand [list, get, set, unset] is deprecated and will be removed in the future. Use `bundle config set waka <value>` instead.")
       end
 
       pending "fails with a helpful error", bundler: "5"
@@ -318,7 +336,7 @@ RSpec.describe "major deprecations" do
       end
 
       it "warns", bundler: "4" do
-        expect(deprecations).to include("Using the `config` command without a subcommand [list, get, set, unset] is deprecated and will be removed in the future. Use `bundle config set --local waka wakapun` instead.")
+        expect(deprecations).to include("Using the `config` command without a subcommand [list, get, set, unset] is deprecated and will be removed in the future. Use `bundle config set --local waka <value>` instead.")
       end
 
       pending "fails with a helpful error", bundler: "5"
@@ -330,7 +348,7 @@ RSpec.describe "major deprecations" do
       end
 
       it "warns", bundler: "4" do
-        expect(deprecations).to include("Using the `config` command without a subcommand [list, get, set, unset] is deprecated and will be removed in the future. Use `bundle config set --global waka wakapun` instead.")
+        expect(deprecations).to include("Using the `config` command without a subcommand [list, get, set, unset] is deprecated and will be removed in the future. Use `bundle config set --global waka <value>` instead.")
       end
 
       pending "fails with a helpful error", bundler: "5"
@@ -437,7 +455,7 @@ RSpec.describe "major deprecations" do
     before do
       bundle_config "path vendor/bundle"
 
-      install_gemfile <<-G
+      gemfile <<-G
         source "https://gem.repo1"
         gem "myrack"
       G
@@ -448,7 +466,7 @@ RSpec.describe "major deprecations" do
       "deployment" => ["deployment", "true"],
       "frozen" => ["frozen", "true"],
       "no-deployment" => ["deployment", "false"],
-      "no-prune" => ["no_prune", "true"],
+      "no-prune" => ["keep_outdated_cache", "true"],
       "path" => ["path", "'vendor/bundle'"],
       "shebang" => ["shebang", "'ruby27'"],
       "system" => ["path.system", "true"],

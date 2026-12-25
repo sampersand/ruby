@@ -48,8 +48,41 @@ describe "IO::Buffer#transfer" do
     end
 
     context "with a block" do
+      ruby_version_is ""..."4.1" do
+        it "transfers memory to a new buffer, breaking the transaction by nullifying the original" do
+          IO::Buffer.for(+"test") do |buffer|
+            info = buffer.to_s
+            @buffer = buffer.transfer
+            @buffer.to_s.should == info
+            buffer.null?.should == true
+          end
+          @buffer.null?.should == false
+        end
+      end
+
+      ruby_version_is "4.1" do
+        it "raises IO::Buffer::LockedError for a mutable String, without nullifying the buffer" do
+          IO::Buffer.for(+"test") do |buffer|
+            -> { buffer.transfer }.should.raise(IO::Buffer::LockedError, "Cannot transfer ownership of locked buffer!")
+            buffer.get_string.should == "test"
+          end
+        end
+
+        it "transfers memory to a new buffer for a frozen String" do
+          IO::Buffer.for("test".freeze) do |buffer|
+            @buffer = buffer.transfer
+            buffer.null?.should == true
+          end
+          @buffer.get_string.should == "test"
+        end
+      end
+    end
+  end
+
+  context "with a String-backed buffer created with .string" do
+    ruby_version_is ""..."4.1" do
       it "transfers memory to a new buffer, breaking the transaction by nullifying the original" do
-        IO::Buffer.for(+"test") do |buffer|
+        IO::Buffer.string(4) do |buffer|
           info = buffer.to_s
           @buffer = buffer.transfer
           @buffer.to_s.should == info
@@ -58,17 +91,14 @@ describe "IO::Buffer#transfer" do
         @buffer.null?.should == false
       end
     end
-  end
 
-  context "with a String-backed buffer created with .string" do
-    it "transfers memory to a new buffer, breaking the transaction by nullifying the original" do
-      IO::Buffer.string(4) do |buffer|
-        info = buffer.to_s
-        @buffer = buffer.transfer
-        @buffer.to_s.should == info
-        buffer.null?.should == true
+    ruby_version_is "4.1" do
+      it "raises IO::Buffer::LockedError without nullifying the buffer" do
+        IO::Buffer.string(4) do |buffer|
+          -> { buffer.transfer }.should.raise(IO::Buffer::LockedError, "Cannot transfer ownership of locked buffer!")
+          buffer.null?.should == false
+        end
       end
-      @buffer.null?.should == false
     end
   end
 
@@ -81,6 +111,18 @@ describe "IO::Buffer#transfer" do
     @buffer.null?.should == false
   end
 
+  ruby_version_is "4.1" do
+    it "raises FrozenError without transferring a frozen buffer" do
+      buffer = IO::Buffer.new(4)
+      buffer.set_string("test")
+      buffer.freeze
+
+      -> { buffer.transfer }.should.raise(FrozenError)
+      buffer.null?.should == false
+      buffer.get_string.should == "test"
+    end
+  end
+
   it "is disallowed while locked, raising IO::Buffer::LockedError" do
     @buffer = IO::Buffer.new(4)
     @buffer.locked do
@@ -89,19 +131,21 @@ describe "IO::Buffer#transfer" do
   end
 
   context "with a slice of a buffer" do
-    it "transfers source to a new slice, not touching the buffer" do
-      @buffer = IO::Buffer.new(4)
-      @buffer.set_string("test")
-      slice = @buffer.slice(0, 2)
-      slice.get_string.should == "te"
+    ruby_version_is ""..."4.1" do
+      it "transfers source to a new slice, not touching the buffer" do
+        @buffer = IO::Buffer.new(4)
+        @buffer.set_string("test")
+        slice = @buffer.slice(0, 2)
+        slice.get_string.should == "te"
 
-      new_slice = slice.transfer
-      slice.null?.should == true
-      new_slice.null?.should == false
-      @buffer.null?.should == false
+        new_slice = slice.transfer
+        slice.null?.should == true
+        new_slice.null?.should == false
+        @buffer.null?.should == false
 
-      new_slice.set_string("ea")
-      @buffer.get_string.should == "east"
+        new_slice.set_string("ea")
+        @buffer.get_string.should == "east"
+      end
     end
 
     it "nullifies buffer, invalidating the slice" do
@@ -109,8 +153,17 @@ describe "IO::Buffer#transfer" do
       slice = buffer.slice(0, 2)
       @buffer = buffer.transfer
 
-      slice.null?.should == false
       slice.valid?.should == false
+
+      ruby_version_is ""..."4.1" do
+        slice.null?.should == false
+      end
+
+      ruby_version_is "4.1" do
+        # Offset-based slices resolve their base from the now-nullified source.
+        slice.null?.should == true
+      end
+
       -> { slice.get_string }.should.raise(IO::Buffer::InvalidatedError, "Buffer has been invalidated!")
     end
   end

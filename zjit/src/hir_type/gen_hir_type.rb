@@ -47,8 +47,11 @@ end
 any = Type.new "Any"
 # Build the Ruby object universe.
 value = any.subtype "RubyValue"
+imemo = value.subtype "IMemo"
 undef_ = value.subtype "Undef"
+# TODO(max): Figure out if CME should be a subtype of IMemo
 value.subtype "CallableMethodEntry"  # rb_callable_method_entry_t*
+value.subtype "Iseq"  # rb_iseq_t*
 basic_object = value.subtype "BasicObject"
 basic_object_exact = basic_object.subtype "BasicObjectExact"
 basic_object_subclass = basic_object.subtype "BasicObjectSubclass"
@@ -134,10 +137,6 @@ nil_exact = final_type "NilClass", c_name: "rb_cNilClass"
 true_exact = final_type "TrueClass", c_name: "rb_cTrueClass"
 false_exact = final_type "FalseClass", c_name: "rb_cFalseClass"
 
-# T_DATA objects have a distinct memory layout for field access and don't have a
-# common class ancestor below BasicObject.
-basic_object.subtype "TData"
-
 # Build the cvalue object universe. This is for C-level types that may be
 # passed around when calling into the Ruby VM or after some strength reduction
 # of HIR.
@@ -202,6 +201,8 @@ $bits["Truthy"] = ["BasicObject & !Falsy"]
 $numeric_bits["Truthy"] = $numeric_bits["BasicObject"] & ~$numeric_bits["Falsy"]
 $bits["NotNil"] = ["BasicObject & !NilClass"]
 $numeric_bits["NotNil"] = $numeric_bits["BasicObject"] & ~$numeric_bits["NilClass"]
+$bits["NotString"] = ["BasicObject & !String"]
+$numeric_bits["NotString"] = $numeric_bits["BasicObject"] & ~$numeric_bits["String"]
 
 # ===== Finished generating the DAG; write Rust code =====
 

@@ -123,6 +123,10 @@ def extract_makefile(makefile, keep = true)
     /^STATIC_LIB[ \t]*=[ \t]*\S+/ =~ m or $static = false
   end
   $preload = Shellwords.shellwords(m[/^preload[ \t]*=[ \t]*(.*)/, 1] || "")
+  if ldflags = m[/^ldflags[ \t]*=[ \t]*(.*)/, 1] and !$LDFLAGS.include?(ldflags)
+    # extconf.rb may have added library paths here, e.g. via pkg_config.
+    $LDFLAGS += " " + ldflags
+  end
   if dldflags = m[/^dldflags[ \t]*=[ \t]*(.*)/, 1] and !$DLDFLAGS.include?(dldflags)
     $DLDFLAGS += " " + dldflags
   end
@@ -569,7 +573,9 @@ extend Module.new {
           "gem_#{$&}\n" "#{$1}$(gem_srcdir)"
         }
         s.sub!(/^(TIMESTAMP_DIR *= *)\$\(extout\)/) {
-          "TARGET_TOPDIR = $(topdir)/.bundle\n" "#{$1}$(TARGET_TOPDIR)"
+          # Absolute, since make resolves a relative target climbing out of
+          # the gem directory through VPATH, possibly into an unrelated tree.
+          "TARGET_TOPDIR = #{mkintpath(File.expand_path($topdir)).unspace}/.bundle\n" "#{$1}$(TARGET_TOPDIR)"
         }
         s.sub!(/^(TARGET_SO_DIR *= *)\$\(RUBYARCHDIR\)/) {
           "TARGET_GEM_DIR = $(TARGET_TOPDIR)/extensions/$(gem_platform)"\
@@ -777,6 +783,7 @@ begin
     end
     submakeopts << 'EXTLDFLAGS="$(EXTLDFLAGS)"'
     submakeopts << 'EXTINITS="$(EXTINITS)"'
+    submakeopts << 'PROGRAM_EXTS='
     submakeopts << 'SHOWFLAGS='
     mf.macro "SUBMAKEOPTS", submakeopts
     mf.macro "NOTE_MESG", %w[$(RUBY) $(top_srcdir)/tool/lib/colorize.rb skip]
@@ -784,6 +791,9 @@ begin
     %w[RM RMDIRS RMDIR RMALL].each {|w| mf.macro w, [RbConfig::CONFIG[w]]}
     if $nmake
       message = ['@(for %I in (', ') do @echo.%~I)']
+    elsif $mswin
+      # See MESSAGE_BEGIN in win32/GNUmakefile.sub.
+      message = ['@if 1==1 (for %%I in (', ') do @echo.%%~I)']
     else
       message = ['@for line in', '; do echo "$$line"; done']
     end

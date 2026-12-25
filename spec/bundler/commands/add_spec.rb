@@ -77,6 +77,14 @@ RSpec.describe "bundle add" do
       expect(the_bundle).to include_gems "foo 1.1"
     end
 
+    it "leaves the Gemfile unchanged when the requested version cannot be found" do
+      original_gemfile = bundled_app_gemfile.read
+      bundle "add foo --version='~> 99.0'", raise_on_error: false
+
+      expect(err).to include("Could not find gem 'foo (~> 99.0)'")
+      expect(bundled_app_gemfile.read).to eq(original_gemfile)
+    end
+
     it "adds multiple version constraints when specified" do
       requirements = ["< 3.0", "> 1.0"]
       bundle "add 'foo' --version='#{requirements.join(", ")}'"
@@ -153,9 +161,10 @@ RSpec.describe "bundle add" do
 
   describe "with --git and --ref" do
     it "adds dependency with specified git source and branch" do
-      bundle "add foo --git=#{lib_path("foo-2.0")} --ref=#{revision_for(lib_path("foo-2.0"))}"
+      ref = revision_for(lib_path("foo-2.0"))
+      bundle "add foo --git=#{lib_path("foo-2.0")} --ref=#{ref}"
 
-      expect(bundled_app_gemfile.read).to match(/gem "foo", ">= 2\.0", git: "#{lib_path("foo-2.0")}", ref: "#{revision_for(lib_path("foo-2.0"))}"/)
+      expect(bundled_app_gemfile.read).to match(/gem "foo", ">= 2\.0", git: "#{lib_path("foo-2.0")}", ref: "#{ref}"/)
       expect(the_bundle).to include_gems "foo 2.0"
     end
   end
@@ -229,9 +238,10 @@ RSpec.describe "bundle add" do
 
   describe "with --git and --ref and --glob" do
     it "adds dependency with specified git source and branch" do
-      bundle "add foo --git=#{lib_path("foo-2.0")} --ref=#{revision_for(lib_path("foo-2.0"))} --glob='./*.gemspec'"
+      ref = revision_for(lib_path("foo-2.0"))
+      bundle "add foo --git=#{lib_path("foo-2.0")} --ref=#{ref} --glob='./*.gemspec'"
 
-      expect(bundled_app_gemfile.read).to match(%r{gem "foo", ">= 2\.0", git: "#{lib_path("foo-2.0")}", ref: "#{revision_for(lib_path("foo-2.0"))}", glob: "\./\*\.gemspec"})
+      expect(bundled_app_gemfile.read).to match(%r{gem "foo", ">= 2\.0", git: "#{lib_path("foo-2.0")}", ref: "#{ref}", glob: "\./\*\.gemspec"})
       expect(the_bundle).to include_gems "foo 2.0"
     end
   end
@@ -397,7 +407,7 @@ RSpec.describe "bundle add" do
 
   describe "when a gem is added which is already specified in Gemfile with version" do
     it "shows an error when added with different version requirement" do
-      install_gemfile <<-G
+      lock_gemfile <<-G
         source "https://gem.repo2"
         gem "myrack", "1.0"
       G
@@ -409,7 +419,7 @@ RSpec.describe "bundle add" do
     end
 
     it "shows error when added without version requirements" do
-      install_gemfile <<-G
+      lock_gemfile <<-G
         source "https://gem.repo2"
         gem "myrack", "1.0"
       G
@@ -424,7 +434,7 @@ RSpec.describe "bundle add" do
 
   describe "when a gem is added which is already specified in Gemfile without version" do
     it "shows an error when added with different version requirement" do
-      install_gemfile <<-G
+      lock_gemfile <<-G
         source "https://gem.repo2"
         gem "myrack"
       G

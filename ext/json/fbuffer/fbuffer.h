@@ -33,17 +33,21 @@ typedef struct FBufferStruct {
 static void fbuffer_free(FBuffer *fb);
 static void fbuffer_clear(FBuffer *fb);
 static void fbuffer_append(FBuffer *fb, const char *newstr, size_t len);
-static void fbuffer_append_long(FBuffer *fb, long number);
+static void fbuffer_append_len(FBuffer *fb, rb_len_t number);
 static inline void fbuffer_append_char(FBuffer *fb, char newchr);
 static VALUE fbuffer_finalize(FBuffer *fb);
 
-static void fbuffer_stack_init(FBuffer *fb, size_t initial_length, char *stack_buffer, size_t stack_buffer_size)
+static void fbuffer_init(FBuffer *fb, size_t initial_length, VALUE io, char *stack_buffer, size_t stack_buffer_size)
 {
-    fb->initial_length = (initial_length > 0) ? initial_length : FBUFFER_INITIAL_LENGTH_DEFAULT;
-    if (stack_buffer) {
+    if (RTEST(io)) {
+        JSON_ASSERT(fb->type == FBUFFER_HEAP_ALLOCATED);
+        fb->io = io;
+        fb->initial_length = (initial_length > 0) ? initial_length : FBUFFER_IO_BUFFER_SIZE;
+    } else {
         fb->type = FBUFFER_STACK_ALLOCATED;
         fb->ptr = stack_buffer;
         fb->capa = stack_buffer_size;
+        fb->initial_length = (initial_length > 0) ? initial_length : FBUFFER_INITIAL_LENGTH_DEFAULT;
     }
 #if JSON_DEBUG
     fb->requested = 0;
@@ -79,45 +83,40 @@ static void fbuffer_flush(FBuffer *fb)
     fbuffer_clear(fb);
 }
 
-static void fbuffer_realloc(FBuffer *fb, size_t required)
+static void fbuffer_realloc(FBuffer *fb, size_t new_capa)
 {
-    if (required > fb->capa) {
+    if (new_capa > fb->capa) {
         if (fb->type == FBUFFER_STACK_ALLOCATED) {
             const char *old_buffer = fb->ptr;
-            fb->ptr = ALLOC_N(char, required);
+            fb->ptr = ALLOC_N(char, new_capa);
             fb->type = FBUFFER_HEAP_ALLOCATED;
             MEMCPY(fb->ptr, old_buffer, char, fb->len);
         } else {
-            JSON_SIZED_REALLOC_N(fb->ptr, char, required, fb->capa);
+            JSON_SIZED_REALLOC_N(fb->ptr, char, new_capa, fb->capa);
         }
-        fb->capa = required;
+        fb->capa = new_capa;
     }
 }
 
 static void fbuffer_do_inc_capa(FBuffer *fb, size_t requested)
 {
     if (RB_UNLIKELY(fb->io)) {
-        if (fb->capa < FBUFFER_IO_BUFFER_SIZE) {
-            fbuffer_realloc(fb, FBUFFER_IO_BUFFER_SIZE);
-        } else {
+        if (fb->capa != 0) {
             fbuffer_flush(fb);
-        }
-
-        if (RB_LIKELY(requested < fb->capa)) {
-            return;
+            if (RB_LIKELY(requested < fb->capa)) {
+                return;
+            }
         }
     }
 
-    size_t required;
+    size_t new_capa = fb->capa ? fb->capa : fb->initial_length;
+    size_t needed_capa = requested + fb->len;
 
-    if (RB_UNLIKELY(!fb->ptr)) {
-        fb->ptr = ALLOC_N(char, fb->initial_length);
-        fb->capa = fb->initial_length;
+    while (new_capa < needed_capa) {
+        new_capa *= 2;
     }
 
-    for (required = fb->capa; requested > required - fb->len; required <<= 1);
-
-    fbuffer_realloc(fb, required);
+    fbuffer_realloc(fb, new_capa);
 }
 
 static inline void fbuffer_inc_capa(FBuffer *fb, size_t requested)
@@ -170,6 +169,10 @@ static inline void fbuffer_append_reserved_char(FBuffer *fb, char chr)
 
 static void fbuffer_append_str(FBuffer *fb, VALUE str)
 {
+    if (RB_UNLIKELY(fb->io)) {
+        // Growing the buffer may flush it and invoke arbitrary Ruby code.
+        str = rb_str_new_frozen(str);
+    }
     const char *ptr;
     size_t len;
     RSTRING_GETMEM(str, ptr, len);
@@ -215,7 +218,7 @@ static inline void fbuffer_advance_to(FBuffer *fb, char *end)
 /*
  * Appends the decimal string representation of \a number into the buffer.
  */
-static void fbuffer_append_long(FBuffer *fb, long number)
+static void fbuffer_append_len(FBuffer *fb, rb_len_t number)
 {
     /*
      * The jeaiii_ultoa() function produces digits left-to-right,
@@ -228,9 +231,9 @@ static void fbuffer_append_long(FBuffer *fb, long number)
      * generated is therefore 20 (including a potential sign character).
      */
 
-    static const int MAX_CHARS_FOR_LONG = 20;
+    static const int MAX_CHARS_FOR_LEN = 20;
 
-    fbuffer_inc_capa(fb, MAX_CHARS_FOR_LONG);
+    fbuffer_inc_capa(fb, MAX_CHARS_FOR_LEN);
 
     if (number < 0) {
         fbuffer_append_reserved_char(fb, '-');
@@ -250,7 +253,9 @@ static VALUE fbuffer_finalize(FBuffer *fb)
 {
     if (fb->io) {
         fbuffer_flush(fb);
-        rb_io_flush(fb->io);
+        if (rb_respond_to(fb->io, rb_intern("flush"))) {
+            rb_io_flush(fb->io);
+        }
         return fb->io;
     } else {
         return rb_utf8_str_new(FBUFFER_PTR(fb), FBUFFER_LEN(fb));
